@@ -2,7 +2,6 @@
 // Tool pathway that handles Google Custom Search functionality
 import { callPathway } from '../../../../lib/pathwayTools.js';
 import logger from '../../../../lib/logger.js';
-import { config } from '../../../../config.js';
 import { getSearchResultId } from '../../../../lib/util.js';
 
 /**
@@ -95,12 +94,12 @@ export default {
         icon: "🌐",
         function: {
             name: "SearchInternet",
-            description: "Search the internet for current knowledge and events using Google CSE. Returns up to 10 results with unique IDs for citation. Prefer reputable sources and apply time filters when the question requires recency. Inspect available results before issuing overlapping follow-up queries; use further searches to fill gaps, corroborate claims, or explore new leads.",
+            description: "Search the internet for current knowledge and events, returning source URLs and unique citation IDs. Google is preferred; Foundry is selected automatically when needed. Use time filters and reputable sources. Foundry applies CSE filters on a best-effort basis. Inspect available results before issuing overlapping follow-up queries. Stop searching if the tool reports a request limit and finish with existing sources.",
             parameters: {
                 type: "object",
                 properties: {
-                    searchRefresh: { type: 'boolean', description: 'Fetch fresh results, bypassing previously cached search results.' },
-                    searchMaxAgeSeconds: { type: 'integer', minimum: 0, description: 'Maximum acceptable age of cached results in seconds. Use 60 for rapidly developing news, or 0 for a fresh search.' },
+                    searchRefresh: { type: 'boolean', description: 'Fetch fresh results instead of reusing cached results.' },
+                    searchMaxAgeSeconds: { type: 'integer', minimum: 0, description: 'Maximum age of cached results in seconds. Use up to 1800 for stable background facts, 60 for developing news, or 0 for a fresh search.' },
                     q: {
                         type: "string",
                         description: "The complete query to pass to Google CSE using Google's search syntax."
@@ -199,18 +198,6 @@ export default {
             });
         }
 
-        // Check if Google CSE credentials are available
-        const env = config.getEnv();
-        const googleKey = env["GOOGLE_CSE_KEY"];
-        const googleCx = env["GOOGLE_CSE_CX"];
-        if (!googleKey || !googleCx) {
-            logger.error('Google Custom Search is not available - missing credentials');
-            return JSON.stringify({
-                error: "Google Custom Search is not available - missing GOOGLE_CSE_KEY and/or GOOGLE_CSE_CX",
-                recoveryMessage: "This tool is not configured. You should try a different search tool."
-            });
-        }
-
         try {
             // Pass-through: call Google CSE with provided args
             const response = await callPathway('google_cse', {
@@ -223,13 +210,13 @@ export default {
                     ? resolver.errors.map(err => err.message || err)
                     : [resolver.errors.message || resolver.errors];
                 const errorMessageStr = errorMessages.join('; ');
-                return JSON.stringify({ error: errorMessageStr, recoveryMessage: "This tool failed. You should try the backup tool for this function." });
+                return JSON.stringify({ error: errorMessageStr, recoveryMessage: "Search chooses its backup provider automatically. If a search limit was reached, stop searching and finish with existing sources; wait for the stated reset before starting more searches." });
             }
 
             // Check if response is null or empty
             if (!response) {
                 logger.error('Google CSE search returned null response');
-                return JSON.stringify({ error: "No response received from Google CSE", recoveryMessage: "This tool failed. You should try the backup tool for this function." });
+                return JSON.stringify({ error: "No response received from Google CSE", recoveryMessage: "Search chooses its backup provider automatically. If a search limit was reached, stop searching and finish with existing sources; wait for the stated reset before starting more searches." });
             }
 
             let parsedResponse;
@@ -237,7 +224,12 @@ export default {
                 parsedResponse = JSON.parse(response);
             } catch (parseError) {
                 logger.error(`Failed to parse Google CSE response: ${parseError.message}`);
-                return JSON.stringify({ error: `Invalid response format from Google CSE: ${parseError.message}`, recoveryMessage: "This tool failed. You should try the backup tool for this function." });
+                return JSON.stringify({ error: `Invalid response format from Google CSE: ${parseError.message}`, recoveryMessage: "Search chooses its backup provider automatically. If a search limit was reached, stop searching and finish with existing sources; wait for the stated reset before starting more searches." });
+            }
+
+            if (!parsedResponse || typeof parsedResponse !== 'object') {
+                logger.error('Google CSE search returned non-object response');
+                return JSON.stringify({ error: "Invalid response format from Google CSE", recoveryMessage: "Search chooses its backup provider automatically. If a search limit was reached, stop searching and finish with existing sources; wait for the stated reset before starting more searches." });
             }
 
             // Check if parsed response indicates an error
@@ -261,7 +253,7 @@ export default {
                 logger.error(`Google CSE API error: ${errorMsg}`);
 
                 // Provide helpful recovery message based on error type
-                let recoveryMessage = "This tool failed. You should try the backup tool for this function.";
+                let recoveryMessage = "Search chooses its backup provider automatically. If a search limit was reached, stop searching and finish with existing sources; wait for the stated reset before starting more searches.";
                 if (typeof errorMsg === 'string') {
                     if (errorMsg.includes('quota') || errorMsg.includes('limit')) {
                         recoveryMessage = "Google CSE quota or rate limit exceeded. Please try again later or use a different search tool.";
@@ -288,9 +280,11 @@ export default {
                 });
             }
 
-            resolver.tool = JSON.stringify({ toolUsed: "GoogleSearch" });
+            resolver.tool = JSON.stringify({ ...(parsedResponse._searchCache ? { searchCache: parsedResponse._searchCache } : {}), toolUsed: parsedResponse._searchProvider === 'foundry' ? 'BingHostedAgentSearch' : 'GoogleSearch' });
             return JSON.stringify({ _type: "SearchResponse", value: results,
-                ...(parsedResponse._searchCache ? { searchCache: parsedResponse._searchCache } : {}) });
+                ...(parsedResponse._searchCache ? { searchCache: parsedResponse._searchCache } : {}),
+                ...(parsedResponse._searchProvider ? { searchProvider: parsedResponse._searchProvider,
+                    searchFallback: parsedResponse._searchFallback, citations: parsedResponse.citations || [] } : {}) });
         } catch (e) {
             const errorMessage = e?.message || e?.toString() || String(e);
             logger.error(`Error in Google CSE search: ${errorMessage}`);
@@ -298,7 +292,7 @@ export default {
             // Return error response instead of throwing so agent can see and adjust
             return JSON.stringify({
                 error: errorMessage,
-                recoveryMessage: "This tool failed. You should try the backup tool for this function."
+                recoveryMessage: "Search chooses its backup provider automatically. If a search limit was reached, stop searching and finish with existing sources; wait for the stated reset before starting more searches."
             });
         }
     }

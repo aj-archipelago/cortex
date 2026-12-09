@@ -1,3 +1,4 @@
+import { applyEndpointAuth } from '../../lib/azureAuthTokenHelper.js';
 import RequestMonitor from '../../lib/requestMonitor.js';
 import ModelPlugin from './modelPlugin.js';
 import { publishRequestProgress } from '../../lib/redisSubscription.js';
@@ -142,7 +143,9 @@ class OpenAIDallE3Plugin extends ModelPlugin {
 
         try {
             const response = await axios.post(editsUrl, form, {
-                headers: { ...headers, ...form.getHeaders() },
+                headers: await applyEndpointAuth(cortexRequest.selectedEndpoint, { ...headers, ...form.getHeaders() }, {
+                    azureAuthTokenHelper: this.config.get('azureAuthTokenHelper'),
+                }),
                 timeout: ((cortexRequest.pathway?.timeout) || 600) * 1000,
                 maxBodyLength: Infinity,
                 maxContentLength: Infinity,

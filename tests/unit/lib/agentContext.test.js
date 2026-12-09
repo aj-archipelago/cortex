@@ -30,25 +30,37 @@ test('parses only the supported single-string context format', (t) => {
 });
 
 test('loads instructions and attaches one generic full-folder target', async (t) => {
+    let capturedListCall = null;
     const result = await loadAgentContext('applet-shared:507f191e810c19729de860ea', {
-        listFiles: async () => [
-            {
-                blobPath: 'AGENTS.md',
-                url: 'https://files.test/agents',
-            },
-            {
-                blobPath: 'skills/answer/SKILL.md',
-                url: 'https://files.test/skill',
-            },
-            {
-                blobPath: 'projects/acme/brief.md',
-                url: 'https://files.test/brief',
-            },
-        ],
+        listFiles: async (contextId, listOptions) => {
+            capturedListCall = { contextId, listOptions };
+            return [
+                {
+                    blobPath: 'AGENTS.md',
+                    url: 'https://files.test/agents',
+                },
+                {
+                    blobPath: 'skills/answer/SKILL.md',
+                    url: 'https://files.test/skill',
+                },
+                {
+                    blobPath: 'projects/acme/brief.md',
+                    url: 'https://files.test/brief',
+                },
+            ];
+        },
         fetchImpl: async (url) => ({
             ok: true,
             text: async () => url.endsWith('agents') ? 'Agent rules' : 'Answer skill',
         }),
+    });
+
+    t.deepEqual(capturedListCall, {
+        contextId: 'applet-shared:507f191e810c19729de860ea',
+        listOptions: {
+            appletId: '507f191e810c19729de860ea',
+            fileScope: 'applet-shared',
+        },
     });
 
     const [{ files, ...target }] = result.fileAccessPlan;

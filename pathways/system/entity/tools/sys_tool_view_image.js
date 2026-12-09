@@ -50,12 +50,16 @@ export default {
         const { files } = args;
 
         if (!files || !Array.isArray(files) || files.length === 0) {
-            throw new Error("Files parameter is required and must be a non-empty array");
+            return JSON.stringify({
+                error: "Files parameter is required and must be a non-empty array of image file references from FileCollection.",
+            });
         }
 
         const fileAccessPlan = normalizeFileAccessPlan(args.fileAccessPlan);
         if (fileAccessPlan.length === 0) {
-            throw new Error("fileAccessPlan is required");
+            return JSON.stringify({
+                error: "No file access scope is available for ViewImages in this request.",
+            });
         }
 
         try {
@@ -64,21 +68,43 @@ export default {
             const imageUrls = [];
             const errors = [];
             const foundFilenames = [];
-
-            // Process each file
-            for (const file of files) {
+            const results = new Array(files.length);
+            const lookupFile = async (file) => {
                 const localPath = typeof file === 'string'
                     ? file.trim().replace(/^file:\/\//i, '').replace(/\\/g, '/')
                     : '';
                 if (/^\/workspace\//.test(localPath) && !localPath.startsWith('/workspace/files/')) {
-                    errors.push(`Local workspace image is not in the file collection: ${file}. Copy this exact file to the current chat's /workspace/files/chats/<chatId>/ folder, then pass its full path. No filename fallback was used.`);
-                    continue;
+                    return {
+                        error: `Local workspace image is not in the file collection: ${file}. Copy this exact file to the current chat's /workspace/files/chats/<chatId>/ folder, then pass its full path. No filename fallback was used.`,
+                    };
                 }
-                const foundFile = await findFileInFileAccessPlan(file, fileAccessPlan, { fileHandlerUrl });
+
+                // Skip legacy Redis metadata enrichment on image lookups; CFH still
+                // decodes blob displayFilename metadata and ensures GCS backup for
+                // Gemini vision models within the 10s lookup budget.
+                const transientErrors = [];
+                const lookupOptions = {
+                    fileHandlerUrl,
+                    includeMetadata: false,
+                    timeoutMs: 10000,
+                    transientErrors,
+                };
+                let foundFile = await findFileInFileAccessPlan(file, fileAccessPlan, lookupOptions);
+                if (!foundFile && transientErrors.length > 0) {
+                    await new Promise((resolve) => setTimeout(resolve, 250));
+                    foundFile = await findFileInFileAccessPlan(file, fileAccessPlan, lookupOptions);
+                }
 
                 if (!foundFile) {
-                    errors.push(`File not found at the supplied reference: ${file}. Use FileCollection to find its exact path.`);
-                    continue;
+                    if (transientErrors.length > 0) {
+                        const lastError = transientErrors[transientErrors.length - 1];
+                        return {
+                            error: `Temporary storage lookup error for ${file} (${lastError}). The file may still exist — retry ViewImages shortly.`,
+                        };
+                    }
+                    return {
+                        error: `File not found at the supplied reference: ${file}. Use FileCollection to find its exact path.`,
+                    };
                 }
 
                 // Check if it's an image by MIME type
@@ -86,8 +112,9 @@ export default {
                 const isImage = isImageLike(file, foundFile);
 
                 if (!isImage) {
-                    errors.push(`File "${foundFile.filename || file}" is not an image file (MIME type: ${mimeType || 'unknown'})`);
-                    continue;
+                    return {
+                        error: `File "${foundFile.filename || file}" is not an image file (MIME type: ${mimeType || 'unknown'})`,
+                    };
                 }
 
                 // Resolve to short-lived URL if possible
@@ -97,20 +124,40 @@ export default {
                     foundFile._contextId || null,
                 );
 
-                // Add to imageUrls array
-                imageUrls.push({
-                    type: "image_url",
-                    url: fileWithShortLivedUrl.url,
-                    gcs: fileWithShortLivedUrl.gcs,
-                    image_url: { url: fileWithShortLivedUrl.url },
-                    hash: fileWithShortLivedUrl.hash,
-                    blobPath: foundFile.blobPath,
-                    _contextId: foundFile._contextId,
-                    mimeType: foundFile.mimeType || foundFile.contentType,
-                    originalFilename: foundFile.filename || file
-                });
+                return {
+                    image: {
+                        type: "image_url",
+                        url: fileWithShortLivedUrl.url,
+                        gcs: fileWithShortLivedUrl.gcs,
+                        image_url: { url: fileWithShortLivedUrl.url },
+                        hash: fileWithShortLivedUrl.hash,
+                        blobPath: foundFile.blobPath,
+                        _contextId: foundFile._contextId,
+                        mimeType: foundFile.mimeType || foundFile.contentType,
+                        originalFilename: foundFile.filename || file
+                    },
+                    filename: foundFile.filename || file,
+                };
+            };
 
-                foundFilenames.push(foundFile.filename || file);
+            let nextIndex = 0;
+            await Promise.all(
+                Array.from({ length: Math.min(4, files.length) }, async () => {
+                    while (nextIndex < files.length) {
+                        const index = nextIndex++;
+                        results[index] = await lookupFile(files[index]);
+                    }
+                }),
+            );
+
+            for (const entry of results) {
+                if (!entry) continue;
+                if (entry.error) {
+                    errors.push(entry.error);
+                    continue;
+                }
+                imageUrls.push(entry.image);
+                foundFilenames.push(entry.filename);
             }
 
             // If no images were found, return error
@@ -123,8 +170,8 @@ export default {
             // Return the file info in a format that can be extracted as toolImages
             // This will be picked up by pathwayTools.js and added to toolImages
             resolver.tool = JSON.stringify({ toolUsed: "ViewImages" });
-
-            const message = imageUrls.length === 1
+            
+            const message = imageUrls.length === 1 
                 ? `Image "${foundFilenames[0]}" is now available for viewing.`
                 : `${imageUrls.length} image(s) (${foundFilenames.join(', ')}) are now available for viewing.`;
 

@@ -1,14 +1,19 @@
+import { memoryQuery } from '../lib/assistantMemoryRecords.js';
+import { assistantMemory, editorScope } from '../lib/assistantMemory.js';
+import { fulfillWithTimeout } from '../lib/promiser.js';
+import { cancelLocalRequest } from './requestCancellation.js';
+import { executeAdmittedAgentRun } from '../lib/agentRunAdmission.js';
 import { getStorageGrant, withStorageGrant } from '../helper-apps/cortex-file-handler/src/security/storageGrant.js';
 import { ModelExecutor } from './modelExecutor.js';
-import { modelEndpoints, resolveModelName } from '../lib/requestExecutor.js';
+import { modelEndpoints, resolveModelName, resolveModelGroupSelection } from '../lib/requestExecutor.js';
 import { v4 as uuidv4 } from 'uuid';
 import { encode } from '../lib/encodeCache.js';
 import { getFirstNToken, getLastNToken, getSemanticChunks } from './chunker.js';
 import { PathwayResponseParser } from './pathwayResponseParser.js';
 import { Prompt } from './prompt.js';
-import { getv, setv } from '../lib/keyValueStorageClient.js';
-import { getvWithDoubleDecryption, setvWithDoubleEncryption } from '../lib/keyValueStorageClient.js';
-import { requestState } from './requestState.js';
+import { getvWithDoubleDecryption } from '../lib/keyValueStorageClient.js';
+import { requestState, retainRequest, deferRequest, startRequest, registerAbortRequest } from './requestState.js';
+import { AgentMemorySnapshot, hasAssistantMemory, promptOccupancyTokens } from '../lib/agentPromptCache.js';
 import { normalizeUsage } from './rest/restUtils.js';
 import { callPathway, addCitationsToResolver } from '../lib/pathwayTools.js';
 import logger from '../lib/logger.js';
@@ -62,23 +67,41 @@ class PathwayResolver {
         Object.defineProperty(this, 'storageGrant', { value: getStorageGrant() });
         this.endpoints = endpoints || modelEndpoints;
         this.config = config;
-        this.pathway = pathway;
+        // Plugins launch tool callbacks without awaiting them. Each continuation
+        // must own execution state until its work (including nested streams) ends.
+        const requestResolver = this;
+        this.pathway = typeof pathway.toolCallback === 'function' ? {
+            ...pathway,
+            toolCallback(...params) {
+                const release = retainRequest(requestResolver.requestId, requestResolver.rootRequestId);
+                try {
+                    return Promise.resolve(pathway.toolCallback.apply(this, params)).finally(release);
+                } catch (error) {
+                    release();
+                    throw error;
+                }
+            },
+        } : pathway;
         this.args = args;
         this.useInputChunking = pathway.useInputChunking;
         this.chunkMaxTokenLength = 0;
         this.warnings = [];
         this.errors = [];
         this.requestId = uuidv4();
-        this.rootRequestId = null;
+        this.promptNow = new Date().toISOString();
+        this.agentMemorySnapshot = new AgentMemorySnapshot();
+        this.rootRequestId = args?.rootRequestId || null;
         this.responseParser = new PathwayResponseParser(pathway);
         this.pathwayResultData = {};
-        this.modelName = [
+        const resolvedSelection = [
             pathway.model,
             args?.model,
             pathway.inputParameters?.model,
             config.get('defaultModelName')
-            ].map(name => name ? resolveModelName(name) : name)
-            .find(modelName => modelName && Object.prototype.hasOwnProperty.call(this.endpoints, modelName));
+            ].map(name => name ? resolveModelGroupSelection(name, this.config) : null)
+            .find(sel => sel?.modelName && Object.prototype.hasOwnProperty.call(this.endpoints, sel.modelName));
+        this.modelName = resolvedSelection?.modelName;
+        this.modelGroupDefaultReasoningEffort = resolvedSelection?.reasoningEffort || null;
         this.model = this.endpoints[this.modelName];
 
         if (!this.model) {
@@ -91,7 +114,7 @@ class PathwayResolver {
             if (specifiedModelName) {
                 const modelGroups = config.get('modelGroups') || {};
                 const isResolvedModelGroup = Object.prototype.hasOwnProperty.call(modelGroups, specifiedModelName)
-                    && resolveModelName(specifiedModelName) === this.modelName;
+                    && resolveModelName(specifiedModelName, this.config) === this.modelName;
                 if (!isResolvedModelGroup) {
                     this.logWarning(`Specified model ${specifiedModelName} not found in config, using ${this.modelName} instead.`);
                 }
@@ -196,7 +219,13 @@ class PathwayResolver {
     // This code handles async and streaming responses for either long-running
     // tasks or streaming model responses
     async asyncResolve(args) {
-        return withStorageGrant(this.storageGrant || null, () => this.asyncResolveAuthorized(args));
+        const release = retainRequest(this.requestId, this.rootRequestId);
+        startRequest(this.requestId);
+        try {
+            return await withStorageGrant(this.storageGrant || null, () => this.asyncResolveAuthorized(args));
+        } finally {
+            release();
+        }
     }
 
     async asyncResolveAuthorized(args) {
@@ -209,11 +238,12 @@ class PathwayResolver {
         let responseData = null;
 
         try {
-            responseData = await this.executePathway(args);
+            responseData = await fulfillWithTimeout(this.executePathway(args), this.pathway.timeout,
+                () => cancelLocalRequest(this.requestId));
         }
         catch (error) {
             this.errors.push(error.message || error.toString());
-            publishRequestProgress({
+            this.publishNestedRequestProgress({
                 requestId: this.rootRequestId || this.requestId,
                 progress: 1,
                 data: '',
@@ -225,7 +255,7 @@ class PathwayResolver {
         }
 
         if (!responseData) {
-            publishRequestProgress({
+            this.publishNestedRequestProgress({
                 requestId: this.rootRequestId || this.requestId,
                 progress: 1,
                 data: '',
@@ -246,8 +276,7 @@ class PathwayResolver {
             await this.handleStream(responseData);
         } else {
             const { completedCount = 1, totalCount = 1 } = requestState[this.requestId];
-            requestState[this.requestId].data = responseData;
-
+            
             // some models don't support progress updates
             if (!modelTypesExcludedFromProgressUpdates.includes(this.model.type)) {
                 const infoObject = sanitizePathwayResultDataForProgress(this.pathwayResultData);
@@ -266,6 +295,9 @@ class PathwayResolver {
             responseKind: responseData && typeof responseData.on === 'function' ? 'stream' : typeof responseData,
             errors: this.errors.length,
         });
+        // Awaited child calls consume the result directly, without retaining it
+        // in the execution registry after completion.
+        return responseData && typeof responseData.on === 'function' ? null : responseData;
     }
 
     mergeResolver(otherResolver) {
@@ -386,6 +418,13 @@ class PathwayResolver {
         }
 
         this._streamUsage = mergedUsage;
+        latencyTrace.mark('stream.usage', {
+            requestId: this.rootRequestId || this.requestId, round: this.modelRound,
+            model: this.modelName, inputCount: mergedUsage.input_tokens,
+            promptInputCount: promptOccupancyTokens(mergedUsage),
+            outputCount: mergedUsage.output_tokens, cachedInputCount: mergedUsage.cache_read_input_tokens,
+            cacheWriteCount: mergedUsage.cache_creation_input_tokens,
+        });
         this.pathwayResultData = {
             ...(this.pathwayResultData || {}),
             usage: [mergedUsage],
@@ -399,6 +438,20 @@ class PathwayResolver {
             resolverRequestId: this.requestId,
             pathway: this.pathway?.name,
             model: this.modelName,
+        });
+        const round = this.modelRound;
+        const privateMemory = hasAssistantMemory(this);
+        const roundStartedAt = this.roundStartedAt;
+        const lastToolCompletedAt = this.lastToolCompletedAt;
+        const model = this.modelName;
+        const trafficClass = this.trafficClass;
+        let firstTextLogged = false;
+        let firstToolLogged = false;
+        const milestone = kind => latencyTrace.mark(kind, {
+            requestId, resolverRequestId: this.requestId, pathway: this.pathway?.name,
+            model, round, trafficClass,
+            roundMs: performance.now() - roundStartedAt,
+            afterToolMs: lastToolCompletedAt == null ? undefined : performance.now() - lastToolCompletedAt,
         });
         let streamErrorOccurred = false;
         let streamErrorMessage = null;
@@ -420,24 +473,12 @@ class PathwayResolver {
             try {
                 const incomingMessage = response;
                 let streamEnded = false;
-                const existingAbortRequest = requestState[requestId]?.abortRequest;
                 const abortStream = () => {
-                    if (typeof existingAbortRequest === 'function') {
-                        existingAbortRequest();
-                    }
                     if (!streamEnded && typeof incomingMessage.destroy === 'function') {
                         incomingMessage.destroy(new Error('Request canceled'));
                     }
                 };
-                requestState[requestId] = {
-                    ...requestState[requestId],
-                    abortRequest: abortStream,
-                };
-                const clearAbortStream = () => {
-                    if (requestState[requestId]?.abortRequest === abortStream) {
-                        delete requestState[requestId].abortRequest;
-                    }
-                };
+                const clearAbortStream = registerAbortRequest(requestId, abortStream);
                 let finishStreamRead = null;
 
                 const onParse = (event) => {
@@ -451,7 +492,7 @@ class PathwayResolver {
                         logger.debug('Received event!')
                         logger.debug(`id: ${event.id || '<none>'}`)
                         logger.debug(`name: ${event.name || '<none>'}`)
-                        logger.debug(`data: ${event.data}`)
+                        if (!privateMemory) logger.debug(`data: ${event.data}`);
 
                         receivedSSEData = true; // Only mark SSE data when we get actual 'event' type
                         sseEventCount++;
@@ -468,10 +509,20 @@ class PathwayResolver {
                         // Check for error events in the stream data
                         try {
                             const eventData = JSON.parse(event.data);
+                            const toolDelta = eventData.choices?.[0]?.delta?.tool_calls?.length
+                                || eventData.delta?.type === 'input_json_delta'
+                                || eventData.content_block?.type === 'tool_use'
+                                || eventData.type === 'response.function_call_arguments.delta'
+                                || eventData.candidates?.[0]?.content?.parts?.some(part => part.functionCall);
+                            if (toolDelta && !firstToolLogged) {
+                                firstToolLogged = true;
+                                milestone('stream.firstTool');
+                            }
                             if (eventData.error) {
                                 streamErrorOccurred = true;
-                                streamErrorMessage = eventData.error.message || JSON.stringify(eventData.error);
+                                streamErrorMessage = privateMemory ? 'Private assistant stream failed.' : eventData.error.message || JSON.stringify(eventData.error);
                                 logger.error(`Stream contained error event: ${streamErrorMessage}`);
+                                if (privateMemory) event.data = JSON.stringify({ error: { message: streamErrorMessage } });
                             }
                         } catch {
                             // Not JSON or no error field, continue normal processing
@@ -491,6 +542,10 @@ class PathwayResolver {
                             streamErrorMessage = requestProgress.error;
                         }
                         const streamedText = extractTextFromStreamData(requestProgress?.data);
+                        if (streamedText?.trim() && !firstTextLogged) {
+                            firstTextLogged = true;
+                            milestone('stream.firstText');
+                        }
                         if (streamedText) {
                             this.streamedContent += streamedText;
                         }
@@ -562,7 +617,7 @@ class PathwayResolver {
                             finishStreamRead && finishStreamRead();
                         }
                     } catch (error) {
-                        logger.error(`Could not publish the stream message: "${event.data}", ${error instanceof Error ? error.stack || error.message : JSON.stringify(error)}`);
+                        logger.error(privateMemory ? 'Could not publish private assistant stream event.' : `Could not publish the stream message: "${event.data}", ${error instanceof Error ? error.stack || error.message : JSON.stringify(error)}`);
                     }
 
                 }
@@ -592,6 +647,7 @@ class PathwayResolver {
                 }
 
                 if (incomingMessage) {
+                    let removeListeners = () => {};
                     try {
                         await new Promise((resolve, reject) => {
                             let settled = false;
@@ -610,9 +666,7 @@ class PathwayResolver {
                                 reject(err);
                             };
                             finishStreamRead = resolveOnce;
-                            incomingMessage.on('data', processStream);
-                            incomingMessage.on('end', resolveOnce);
-                            incomingMessage.on('error', (err) => {
+                            const onError = (err) => {
                                 if (this.isCanceled()) {
                                     resolveOnce();
                                     return;
@@ -620,8 +674,8 @@ class PathwayResolver {
                                 streamErrorOccurred = true;
                                 streamErrorMessage = err instanceof Error ? err.message : String(err);
                                 rejectOnce(err);
-                            });
-                            incomingMessage.on('close', () => {
+                            };
+                            const onClose = () => {
                                 if (this.isCanceled()) {
                                     resolveOnce();
                                     return;
@@ -635,10 +689,23 @@ class PathwayResolver {
                                     logger.warn('Stream closed before terminal event; final usage may be missing');
                                 }
                                 resolveOnce();
-                            });
+                            };
+                            removeListeners = () => {
+                                incomingMessage.off('data', processStream);
+                                incomingMessage.off('end', resolveOnce);
+                                incomingMessage.off('error', onError);
+                                incomingMessage.off('close', onClose);
+                            };
+                            incomingMessage.on('data', processStream);
+                            incomingMessage.on('end', resolveOnce);
+                            incomingMessage.on('error', onError);
+                            incomingMessage.on('close', onClose);
+                            if (incomingMessage.destroyed || incomingMessage.readableEnded) resolveOnce();
                         });
                     } finally {
                         finishStreamRead = null;
+                        removeListeners();
+                        if (streamErrorOccurred) incomingMessage.destroy?.();
                         clearAbortStream();
                     }
                 }
@@ -654,7 +721,7 @@ class PathwayResolver {
             // Safety net: if the stream ended without a finishReason but the plugin
             // has pending tool calls that were never dispatched, dispatch them now.
             // This handles edge-case models that never send finishReason: "STOP".
-            if (!toolCallbackInvoked && !completionSent && !streamErrorOccurred) {
+            if (!this.isCanceled() && !toolCallbackInvoked && !completionSent && !streamErrorOccurred) {
                 const plugin = this.modelExecutor.plugin;
                 if (plugin.hadToolCalls && plugin.toolCallsBuffer?.length > 0 && plugin.pathwayToolCallback) {
                     const validToolCalls = plugin.toolCallsBuffer.filter(tc => tc?.function?.name);
@@ -688,7 +755,8 @@ class PathwayResolver {
             // 2. OR we received SSE data but no completion was sent (and no tool callback)
             // 3. OR empty stream (will only happen if retry logic exhausted - see executePathway)
             // Don't send completion if a tool callback was invoked (stream will resume)
-            const shouldSendCompletion = !toolCallbackInvoked && !completionSent &&
+            // or the request was canceled (stop/timeout owns terminal state).
+            const shouldSendCompletion = !this.isCanceled() && !toolCallbackInvoked && !completionSent &&
                 (streamErrorOccurred || receivedSSEData);
 
             if (shouldSendCompletion) {
@@ -743,11 +811,10 @@ class PathwayResolver {
         });
         // Either we're dealing with an async request, stream, or regular request
         if (args.async || args.stream) {
-            if (!requestState[this.requestId]) {
-                requestState[this.requestId] = {}
-            }
+            if (this.isCanceled()) throw new Error('Request canceled');
             this.rootRequestId = args.rootRequestId ?? null;
-            requestState[this.requestId] = { ...requestState[this.requestId], args, resolver: this.asyncResolve.bind(this), pathwayResolver: this };
+            deferRequest(this.requestId, this.rootRequestId);
+            Object.assign(requestState[this.requestId], { args, resolver: this.asyncResolve.bind(this), pathwayResolver: this });
             latencyTrace.end(span, { returnedRequestId: true });
             return this.requestId;
         }
@@ -762,7 +829,17 @@ class PathwayResolver {
     }
 
     async executePathway(args) {
-        return withStorageGrant(this.storageGrant || null, () => this.executeAuthorizedPathway(args));
+        const release = retainRequest(this.requestId, this.rootRequestId);
+        const execute = () => {
+            if (this.isCanceled()) throw new Error('Request canceled');
+            return withStorageGrant(this.storageGrant || null, () => this.executeAuthorizedPathway(args));
+        };
+        try {
+            return await (this.pathway.name === 'sys_entity_agent'
+                ? executeAdmittedAgentRun(this, args, execute) : execute());
+        } finally {
+            release();
+        }
     }
 
     async executeAuthorizedPathway(args) {
@@ -791,6 +868,10 @@ class PathwayResolver {
     }
 
     async promptAndParse(args) {
+        this.modelRound = (this.modelRound || 0) + 1;
+        this.roundStartedAt = performance.now();
+        this.trafficClass = args.chatId ? 'chat' : args.agentContext ? 'assistant_task' : 'unspecified';
+        this._streamUsage = null;
         const span = latencyTrace.start('resolver.promptAndParse', {
             requestId: this.requestId,
             rootRequestId: this.rootRequestId || undefined,
@@ -816,61 +897,50 @@ class PathwayResolver {
         this.savedContextId = args.memoryContextId || contextId || uuidv4();
 
         // Check if memory is enabled (default true for backward compatibility)
-        const memoryEnabled = useMemory !== false;
-
+        const usesContextMemory = this.pathway.usesContextMemory !== false;
+        const memoryEnabled = usesContextMemory && useMemory !== false;
+        
         const loadMemory = async () => {
-            try {
-                // Always load savedContext (legacy feature)
-                this.savedContext = (getvWithDoubleDecryption && await getvWithDoubleDecryption(this.savedContextId, this.args?.contextKey)) || {};
-                this.initialState = { savedContext: this.savedContext };
-
-                // Only load memory* sections if memory is enabled
-                if (memoryEnabled) {
-                    const [memorySelf, memoryDirectives, memoryTopics, memoryUser, memoryContext] = await Promise.all([
-                        callPathway('sys_read_memory', { contextId: this.savedContextId, section: 'memorySelf', priority: 1, stripMetadata: true, contextKey: this.args?.contextKey }),
-                        callPathway('sys_read_memory', { contextId: this.savedContextId, section: 'memoryDirectives', priority: 1, stripMetadata: true, contextKey: this.args?.contextKey }),
-                        callPathway('sys_read_memory', { contextId: this.savedContextId, section: 'memoryTopics', priority: 0, numResults: 10, contextKey: this.args?.contextKey }),
-                        callPathway('sys_read_memory', { contextId: this.savedContextId, section: 'memoryUser', priority: 1, stripMetadata: true, contextKey: this.args?.contextKey }),
-                        callPathway('sys_read_memory', { contextId: this.savedContextId, section: 'memoryContext', priority: 0, contextKey: this.args?.contextKey }),
-                    ]).catch(error => {
-                        this.logError(`Failed to load memory: ${error.message}`);
-                        return ['','','','',''];
-                    });
-
-                    this.memorySelf = memorySelf || '';
-                    this.memoryDirectives = memoryDirectives || '';
-                    this.memoryTopics = memoryTopics || '';
-                    this.memoryUser = memoryUser || '';
-                    this.memoryContext = memoryContext || '';
-                } else {
-                    this.memorySelf = '';
-                    this.memoryDirectives = '';
-                    this.memoryTopics = '';
-                    this.memoryUser = '';
-                    this.memoryContext = '';
+            const read = async () => {
+                const key = this.args?.contextKey;
+                // Stateless pathways and memory-disabled assistant requests
+                // have no context to preload for the model.
+                if (!usesContextMemory || (!args.memoryContextId && !contextId) || (!memoryEnabled && this.pathway?.name === 'sys_entity_agent')) {
+                    return { savedContext: {}, sections: [], cacheable: true, epoch: '0' };
                 }
+                if (this.pathway?.name !== 'sys_entity_agent') {
+                    await editorScope({ contextId: this.savedContextId, entityId: args.entityId });
+                }
+                if (memoryEnabled) {
+                    return assistantMemory().preload(this.savedContextId, key, memoryQuery(args.chatHistory));
+                }
+                const savedContext = await getvWithDoubleDecryption?.(this.savedContextId, key);
+                return { savedContext: savedContext || {}, sections: [], cacheable: true };
+            };
+            try {
+                const snapshot = this.pathway?.name === 'sys_entity_agent'
+                    ? await this.agentMemorySnapshot.get([this.savedContextId, this.args?.contextKey, memoryEnabled], read)
+                    : await read();
+                this.assistantMemoryEpoch = snapshot.epoch;
+                this.savedContext = { ...snapshot.savedContext };
+                this.originalSavedContext = this.savedContext;
+                this.contextChanges = null;
+                [this.memorySelf, this.memoryDirectives, this.memoryTopics, this.memoryUser, this.memoryContext] =
+                    Array.from({ length: 5 }, (_, i) => snapshot.sections[i] || '');
             } catch (error) {
                 this.logError(`Error in loadMemory: ${error.message}`);
                 this.savedContext = {};
-                this.memorySelf = '';
-                this.memoryDirectives = '';
-                this.memoryTopics = '';
-                this.memoryUser = '';
-                this.memoryContext = '';
-                this.initialState = { savedContext: {} };
+                this.memorySelf = this.memoryDirectives = this.memoryTopics = this.memoryUser = this.memoryContext = '';
+                this.assistantMemoryEpoch = undefined;
+                this.originalSavedContext = null;
+                this.contextChanges = null;
             }
         };
 
         const saveChangedMemory = async () => {
-            // Always save savedContext (legacy feature, not governed by useMemory)
-            this.savedContextId = this.savedContextId || uuidv4();
-
-            const currentState = {
-                savedContext: this.savedContext,
-            };
-
-            if (currentState.savedContext !== this.initialState.savedContext) {
-                setvWithDoubleEncryption && await setvWithDoubleEncryption(this.savedContextId, this.savedContext, this.args?.contextKey);
+            if (usesContextMemory && this.contextChanges) {
+                if (!this.originalSavedContext) throw new Error('Cannot save an unreadable context.');
+                await assistantMemory().saveContext(this.savedContextId, this.args?.contextKey, this.contextChanges, this.originalSavedContext);
             }
         };
 
@@ -972,7 +1042,11 @@ class PathwayResolver {
             }
         }
         this.errors.push(msg);
-        logger.error(error);
+        if (error instanceof Error) {
+            logger.error(error);
+        } else {
+            logger.error(msg);
+        }
     }
 
     // Here we choose how to handle long input - either summarize or chunk
@@ -1065,7 +1139,7 @@ class PathwayResolver {
         }
 
         // Store the request state
-        requestState[this.requestId] = { ...requestState[this.requestId], totalCount: anticipatedRequestCount, completedCount: 0 };
+        Object.assign(requestState[this.requestId] ||= {}, { totalCount: anticipatedRequestCount, completedCount: 0 });
 
         if (chunks.length > 1) {
             // stream behaves as async if there are multiple chunks
@@ -1159,12 +1233,14 @@ class PathwayResolver {
      * @throws {Error} If the new model is not found in the endpoints
      */
     swapModel(newModelName) {
-        const resolvedName = resolveModelName(newModelName);
+        const selection = resolveModelGroupSelection(newModelName, this.config);
+        const resolvedName = selection.modelName;
         if (!this.endpoints[resolvedName]) {
             throw new Error(`Model ${resolvedName} not found in config`);
         }
 
         this.modelName = resolvedName;
+        this.modelGroupDefaultReasoningEffort = selection.reasoningEffort || null;
         this.model = this.endpoints[resolvedName];
 
         // Create new ModelExecutor with the new model
@@ -1194,14 +1270,18 @@ class PathwayResolver {
         let result = '';
 
         try {
+            const effectiveParameters = !parameters?.reasoningEffort && this.modelGroupDefaultReasoningEffort
+                ? { ...parameters, reasoningEffort: this.modelGroupDefaultReasoningEffort }
+                : parameters;
             result = await this.modelExecutor.execute(text, {
-                ...parameters,
+                ...effectiveParameters,
                 ...this.savedContext,
                 memorySelf: this.memorySelf,
                 memoryDirectives: this.memoryDirectives,
                 memoryTopics: this.memoryTopics,
                 memoryUser: this.memoryUser,
-                memoryContext: this.memoryContext
+                memoryContext: this.memoryContext,
+                _promptNow: this.pathway?.name === 'sys_entity_agent' ? this.promptNow : undefined,
             }, prompt, this);
         } finally {
             latencyTrace.end(span, {
@@ -1229,7 +1309,8 @@ class PathwayResolver {
             if (["memorySelf", "memoryUser", "memoryDirectives", "memoryTopics"].includes(prompt.saveResultTo)) {
                 this[prompt.saveResultTo] = result;
             }
-            this.savedContext[prompt.saveResultTo] = result;
+            this.contextChanges = { ...this.contextChanges, [prompt.saveResultTo]: result };
+            this.savedContext = { ...this.savedContext, [prompt.saveResultTo]: result };
         }
         return result;
     }

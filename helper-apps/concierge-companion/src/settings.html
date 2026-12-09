@@ -21,7 +21,7 @@
                 /></picture>
                 <div>
                     <h1 data-t="title">Concierge Companion</h1>
-                    <p data-t="intro">Your tools, wherever they run.</p>
+                    <p id="intro" data-t="intro">Your tools, wherever they run.</p>
                 </div>
             </header>
             <div class="status-line">
@@ -40,8 +40,11 @@
                     ><span id="approval-site" dir="ltr"></span>
                 </div>
                 <p id="approval-tool"></p>
+                <p id="pair-desktop-scope" data-t="desktopScope" hidden>Desktop control lets the account above see your screens and use your mouse and keyboard. You can turn it off in Companion.</p>
+                <p id="keychain-help" hidden data-t="keychainHelp">If Keychain asks about Concierge Companion, choose Always Allow to remember this connection.</p>
                 <div class="actions">
-                    <button id="approve" data-t="approve">
+                    <button id="approve-desktop" hidden data-t="approveDesktop">Connect and set up desktop control</button>
+                    <button id="approve" class="secondary" data-t="approve">
                         Approve connection</button
                     ><button id="cancel" class="secondary" data-t="cancel">
                         Cancel
@@ -54,11 +57,21 @@
                     Open Connectors in Concierge and select “Connect this
                     computer”. Your account will be filled in for you.
                 </p>
-                <div class="steps">
-                    <span data-t="installed">Installed</span
-                    ><span data-t="connectStep">Connect</span
-                    ><span data-t="approveStep">Approve</span>
+                <button id="welcome-open" data-t="openToConnect">Open Concierge to connect</button>
+            </section>
+            <section id="desktop-card" hidden>
+                <p id="desktop-step" class="eyebrow" hidden></p>
+                <h2 id="computer-title">Desktop control</h2>
+                <p id="desktop-explanation"></p>
+                <p id="desktop-progress" role="status" hidden></p>
+                <button type="button" id="desktop-primary" class="full"></button>
+                <div id="desktop-recovery" hidden>
+                    <p id="recovery-help"></p>
+                    <button type="button" id="desktop-relaunch" class="secondary full"></button>
                 </div>
+                <button type="button" id="desktop-off" class="text-button" hidden></button>
+                <button type="button" id="test-screenshot" class="text-button" data-t="testScreenshot" hidden>Test screenshot locally</button>
+                <small class="shell-sub" id="capture-result" role="status"></small>
             </section>
             <section id="connected" hidden>
                 <div class="section-top">
@@ -102,11 +115,64 @@
                     ><span
                         ><strong data-t="files">Choose a folder</strong
                         ><small data-t="filesHelp"
-                            >Read and edit files you choose. No setup
+                            >Share folders as read-only or editable. No setup
                             needed.</small
                         ></span
                     ><span aria-hidden="true">+</span>
                 </button>
+                <div class="shell-card">
+                    <div class="section-top">
+                        <div>
+                            <strong data-t="shellTitle">Shell commands</strong>
+                            <small class="shell-sub" data-t="shellHelp"
+                                >Let Concierge run terminal commands on this
+                                computer (LocalSSH).</small
+                            >
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="shell-enabled" />
+                            <span data-t="shellEnable">Enable</span>
+                        </label>
+                    </div>
+                    <div id="shell-options" class="shell-options" hidden>
+                        <label for="shell-mode" data-t="shellModeLabel"
+                            >Permission mode</label
+                        >
+                        <select id="shell-mode">
+                            <option value="always_ask" data-t="modeAlwaysAsk">
+                                Always ask (with remember for session)
+                            </option>
+                            <option
+                                value="auto_approve"
+                                data-t="modeAutoApprove"
+                            >
+                                Auto-approve safe commands (AI review)
+                            </option>
+                            <option
+                                value="always_allow"
+                                data-t="modeAlwaysAllow"
+                            >
+                                Always allow (run without asking)
+                            </option>
+                        </select>
+                        <p id="shell-mode-help" class="shell-mode-help"></p>
+                        <div
+                            id="shell-session-row"
+                            class="shell-session-row"
+                            hidden
+                        >
+                            <span id="shell-session-count"></span>
+                            <button
+                                id="clear-session"
+                                type="button"
+                                class="text-button"
+                                data-t="clearSession"
+                            >
+                                Clear remembered
+                            </button>
+                        </div>
+                    </div>
+                </div>
             </section>
             <details id="advanced">
                 <summary data-t="advanced">Advanced settings</summary>
@@ -172,7 +238,7 @@
                     </div>
                 </section>
             </details>
-            <footer>
+            <footer id="footer">
                 <span id="update-status"></span
                 ><button
                     id="update"

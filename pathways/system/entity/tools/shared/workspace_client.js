@@ -1,3 +1,4 @@
+import { isUsableACIWorkspaceUrl } from './backends/workspaceAddress.js';
 import { assistantExecutionUser } from '../../../../../lib/assistantExecution.js';
 import { resolveColleagueWorkspace } from '../../../../../lib/colleagues.js';
 // workspace_client.js
@@ -95,7 +96,7 @@ async function refreshWorkspaceUrlFromBackend(entityId, entityConfig, backend = 
         return entityConfig;
     }
 
-    if (!currentUrl || currentUrl === workspace.url) return entityConfig;
+    if (!isUsableACIWorkspaceUrl(currentUrl) || currentUrl === workspace.url) return entityConfig;
 
     const freshEntityConfig = (await loadEntityConfig(entityId, { fresh: true })) || entityConfig;
     const freshWorkspace = freshEntityConfig?.workspace;
@@ -790,24 +791,29 @@ export async function workspaceRequest(entityId, endpoint, body = null, options 
     let workspace = entityConfig.workspace;
     markActivity();
 
-    try {
-        const buildFetchOptions = (secret) => {
-            const fetchOptions = {
-                method,
-                headers: {
-                    'x-workspace-secret': secret,
-                    'Content-Type': 'application/json',
-                },
-                signal: AbortSignal.timeout(timeoutMs),
-            };
-
-            if (body && method !== 'GET') {
-                fetchOptions.body = JSON.stringify(body);
-            }
-
-            return fetchOptions;
+    const buildFetchOptions = (secret) => {
+        const fetchOptions = {
+            method,
+            headers: {
+                'x-workspace-secret': secret,
+                'Content-Type': 'application/json',
+            },
+            signal: AbortSignal.timeout(timeoutMs),
+            // Undici's default header timeout can expire before a long
+            // foreground process. Reuse one pool for the supported maximum.
+            ...(endpoint === '/shell' && timeoutMs > 300_000
+                ? { dispatcher: getLongFetchDispatcher(610_000) }
+                : {}),
         };
 
+        if (body && method !== 'GET') {
+            fetchOptions.body = JSON.stringify(body);
+        }
+
+        return fetchOptions;
+    };
+
+    try {
         let response = await fetch(`${workspace.url}${endpoint}`, buildFetchOptions(workspace.secret));
 
         markActivity();
@@ -943,17 +949,7 @@ export async function workspaceRequest(entityId, endpoint, body = null, options 
                 const refreshedEntityConfig = await refreshWorkspaceUrlFromBackend(entityId, entityConfig);
                 if (refreshedEntityConfig?.workspace?.url && refreshedEntityConfig.workspace.url !== entityConfig.workspace.url) {
                     entityConfig = refreshedEntityConfig;
-                    const retryOptions = {
-                        method,
-                        headers: {
-                            'x-workspace-secret': entityConfig.workspace.secret,
-                            'Content-Type': 'application/json',
-                        },
-                        signal: AbortSignal.timeout(timeoutMs),
-                    };
-                    if (body && method !== 'GET') {
-                        retryOptions.body = JSON.stringify(body);
-                    }
+                    const retryOptions = buildFetchOptions(entityConfig.workspace.secret);
                     const retryResponse = await fetch(`${entityConfig.workspace.url}${endpoint}`, retryOptions);
                     markActivity();
                     if (retryResponse.status === 401 && entityConfig.workspace.bootstrapSecret) {
@@ -1030,18 +1026,70 @@ export async function workspaceRequest(entityId, endpoint, body = null, options 
                 });
             }
 
-            // Container is dead — re-provision and retry the request in the same call
-            logger.warn(`Workspace for ${entityId} unreachable — re-provisioning`);
-            if (!reconciledMissingContainer && !runtimeChanged) {
-                try {
-                    await getEntityStore().upsertEntity({
-                        ...entityConfig,
-                        workspace: { ...entityConfig.workspace, status: 'error' },
-                    });
-                } catch { /* best effort */ }
+            // A successful health probe followed by another failed request is
+            // not evidence that the container needs replacing.
+            if (options._connectionRecoveryProbed) {
+                return { success: false, error: 'Workspace connection failed again after recovery; workspace preserved. Check the previous command outcome before retrying.' };
             }
 
             await emitWorkspaceLifecycle(onWorkspaceLifecycle, { type: 'start', phase: 'reconnect', message: 'Reconnecting workspace' });
+            if (!reconciledMissingContainer && !runtimeChanged) {
+                const recoveryMs = config.get('workspaceConnectionRecoveryTimeoutMs');
+                logger.warn(`Workspace connection failed for ${entityId} (${causeCode || e.code || e.name}); allowing ${recoveryMs}ms for recovery`);
+                const recovered = await waitForHealth(entityConfig.workspace.url, recoveryMs, {
+                    backoff: true,
+                    onPoll: markActivity,
+                });
+                // Another host or Azure may have changed the runtime while we
+                // waited. Never mark a replacement's state as failed.
+                const refreshedConfig = await loadEntityConfig(entityId, { fresh: true });
+                if (!refreshedConfig?.workspace?.url) {
+                    const error = 'Workspace changed during connection recovery; retry from its current state.';
+                    await emitWorkspaceLifecycle(onWorkspaceLifecycle, { type: 'finish', phase: 'reconnect', success: false, error });
+                    return { success: false, error };
+                }
+                entityConfig = await refreshWorkspaceUrlFromBackend(entityId, refreshedConfig);
+                const nextWorkspace = entityConfig.workspace;
+                const changed = nextWorkspace.containerId !== failedWorkspace.containerId
+                    || nextWorkspace.url !== failedWorkspace.url
+                    || nextWorkspace.secret !== failedWorkspace.secret
+                    || nextWorkspace.status !== failedWorkspace.status;
+
+                if (recovered || changed) {
+                    markActivity();
+                    await emitWorkspaceLifecycle(onWorkspaceLifecycle, { type: 'finish', phase: 'reconnect', success: true });
+                    // A lost response can mean a shell command already ran.
+                    // Only replay reads or requests known not to have connected.
+                    const safeToReplay = method === 'GET' || method === 'HEAD'
+                        || ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(causeCode || e.code);
+                    if (!safeToReplay) {
+                        return {
+                            success: false,
+                            outcomeUnknown: true,
+                            error: 'Workspace connection recovered, but the previous request may have executed. Workspace preserved; inspect its files or jobs before retrying the command.',
+                        };
+                    }
+                    return await workspaceRequest(entityId, endpoint, body, {
+                        ...options,
+                        _connectionRecoveryRetried: true,
+                        _connectionRecoveryProbed: true,
+                    });
+                }
+
+                // The full recovery window elapsed. Keep automatic replacement,
+                // but claim this exact runtime rather than overwriting newer state.
+                try {
+                    const claimed = await getEntityStore().compareAndSetWorkspace(
+                        entityId, nextWorkspace, { ...nextWorkspace, status: 'error' },
+                    );
+                    if (!claimed) throw new Error('Workspace changed before replacement; retry from its current state.');
+                } catch (claimError) {
+                    await emitWorkspaceLifecycle(onWorkspaceLifecycle, { type: 'finish', phase: 'reconnect', success: false, error: claimError.message });
+                    return { success: false, error: claimError.message };
+                }
+            }
+
+            logger.warn(`Workspace for ${entityId} still unreachable after recovery — re-provisioning`);
             const provisionResult = await provisionWorkspace(entityId, entityConfig, options);
             await emitWorkspaceLifecycle(onWorkspaceLifecycle, {
                 type: 'finish',
@@ -1059,17 +1107,7 @@ export async function workspaceRequest(entityId, endpoint, body = null, options 
                 return { success: false, error: 'Re-provision completed but config not available' };
             }
             try {
-                const retryOptions = {
-                    method,
-                    headers: {
-                        'x-workspace-secret': entityConfig.workspace.secret,
-                        'Content-Type': 'application/json',
-                    },
-                    signal: AbortSignal.timeout(timeoutMs),
-                };
-                if (body && method !== 'GET') {
-                    retryOptions.body = JSON.stringify(body);
-                }
+                const retryOptions = buildFetchOptions(entityConfig.workspace.secret);
                 const retryResponse = await fetch(`${entityConfig.workspace.url}${endpoint}`, retryOptions);
                 markActivity();
                 const retryData = await retryResponse.json();
@@ -2009,8 +2047,35 @@ async function fetchWorkspaceJsonWithAuthRecovery(entityId, entityConfig, endpoi
         throw new Error(`${endpoint} fetch failed: workspace URL or secret is missing`);
     }
 
-    let result = await fetchWorkspaceJson(workspace.url, workspace.secret, endpoint, options);
-    if (result.response.status !== 401 || !workspace.bootstrapSecret || !entityId) {
+    const isACI = config.get('workspaceBackend') === 'aci';
+    if (isACI && !isUsableACIWorkspaceUrl(workspace.url)) {
+        currentConfig = await refreshWorkspaceUrlFromBackend(entityId, currentConfig);
+        workspace = currentConfig?.workspace;
+        if (!isUsableACIWorkspaceUrl(workspace?.url) || !workspace?.secret
+            || workspace.containerId !== entityConfig.workspace.containerId) {
+            throw new Error(`${endpoint} fetch failed: workspace has no usable ACI address`);
+        }
+    }
+
+    let result;
+    try {
+        result = await fetchWorkspaceJson(workspace.url, workspace.secret, endpoint, options);
+    } catch (error) {
+        // ACI can change IP without returning an HTTP response at the old one.
+        // Retry a read once, and only for a new valid address of the same runtime.
+        // Never replay a backup or other mutation after an ambiguous failure.
+        if (!isACI || (options.method || 'GET').toUpperCase() !== 'GET') throw error;
+        const refreshedConfig = await refreshWorkspaceUrlFromBackend(entityId, currentConfig);
+        const refreshedWorkspace = refreshedConfig?.workspace;
+        if (!isUsableACIWorkspaceUrl(refreshedWorkspace?.url)
+            || !refreshedWorkspace.secret
+            || refreshedWorkspace.containerId !== workspace.containerId
+            || refreshedWorkspace.url === workspace.url) throw error;
+        currentConfig = refreshedConfig;
+        workspace = refreshedWorkspace;
+        result = await fetchWorkspaceJson(workspace.url, workspace.secret, endpoint, options);
+    }
+    if (result.response.status !== 401 || !entityId) {
         return {
             ...result,
             entityConfig: currentConfig,
@@ -2019,7 +2084,29 @@ async function fetchWorkspaceJsonWithAuthRecovery(entityId, entityConfig, endpoi
         };
     }
 
+    // A secret can rotate without the ACI address changing. Read authoritative
+    // credentials before considering recovery, including for read-only reaper
+    // probes. Never let a stale probe follow a replacement runtime.
+    const freshConfig = await loadEntityConfig(entityId, { fresh: true });
+    const freshWorkspace = freshConfig?.workspace;
+    if (workspace.containerId && freshWorkspace?.containerId !== workspace.containerId) {
+        return { ...result, entityConfig: currentConfig, workspace, authRecovered: false };
+    }
+    if (workspace.containerId && freshWorkspace?.secret
+        && freshWorkspace.url === workspace.url
+        && freshWorkspace.secret !== workspace.secret) {
+        currentConfig = freshConfig;
+        workspace = freshWorkspace;
+        result = await fetchWorkspaceJson(workspace.url, workspace.secret, endpoint, options);
+        if (result.response.status !== 401) {
+            return { ...result, entityConfig: currentConfig, workspace, authRecovered: false };
+        }
+    }
+
     const refreshedConfig = await refreshWorkspaceUrlFromBackend(entityId, currentConfig);
+    if (refreshedConfig?.workspace?.containerId !== workspace.containerId) {
+        return { ...result, entityConfig: currentConfig, workspace, authRecovered: false };
+    }
     if (refreshedConfig?.workspace?.url && refreshedConfig.workspace.url !== workspace.url) {
         currentConfig = refreshedConfig;
         workspace = currentConfig.workspace;
@@ -2032,6 +2119,13 @@ async function fetchWorkspaceJsonWithAuthRecovery(entityId, entityConfig, endpoi
                 authRecovered: false,
             };
         }
+    }
+
+    // Safety probes must not turn an auth failure into a long-running restore.
+    // A failed job inventory keeps reaping/image replacement deferred; an
+    // ordinary workspace request owns recovery instead.
+    if (options.allowAuthRecovery === false || !workspace.bootstrapSecret) {
+        return { ...result, entityConfig: currentConfig, workspace, authRecovered: false };
     }
 
     const recoveredConfig = await recoverWorkspaceAuthWithBootstrapSecret(entityId, currentConfig, options);
@@ -2405,8 +2499,11 @@ async function ensureWorkspaceReady(entityId, options = {}) {
 
 async function reprovisionStaleWorkspace(entityId, entityConfig, options, onWorkspaceLifecycle) {
     if (reprovisionLocks.has(entityId)) {
-        await reprovisionLocks.get(entityId);
+        const pendingResult = await reprovisionLocks.get(entityId);
         const nextEntityConfig = await loadEntityConfig(entityId, { fresh: true });
+        if (pendingResult.imageUpgradeDeferred) {
+            return { ...pendingResult, entityConfig: nextEntityConfig };
+        }
         const expectedVersion = config.get('workspaceImageVersion');
         if (!expectedVersion || nextEntityConfig?.workspace?.imageVersion === expectedVersion) {
             return { success: true, entityConfig: nextEntityConfig };
@@ -2415,6 +2512,14 @@ async function reprovisionStaleWorkspace(entityId, entityConfig, options, onWork
     }
 
     const reprovisionPromise = (async () => {
+        // An image rollout must not terminate a running task. Keep serving the
+        // current workspace until its jobs finish; retry the upgrade on demand.
+        // An unavailable or malformed job inventory is not evidence of idleness.
+        const jobsCheck = await getWorkspaceBackgroundJobsStatus(entityConfig);
+        if (!jobsCheck.ok || jobsCheck.hasRunningJobs) {
+            logger.info(`Deferring workspace image update for ${entityId}: ${jobsCheck.reason}`);
+            return { success: true, entityConfig, imageUpgradeDeferred: true };
+        }
         await emitWorkspaceLifecycle(onWorkspaceLifecycle, { type: 'start', phase: 'reprovision', message: 'Updating workspace' });
         const destroyResult = await destroyWorkspace(entityId, entityConfig, { onWorkspaceLifecycle });
         if (!destroyResult.success) {
@@ -2967,11 +3072,19 @@ async function restoreRestartedWorkspace(entityId, entityConfig, container, back
             throw new Error('Workspace changed before recovery; retry from current state');
         }
         logger.warn(`Restoring restarted workspace for ${entityId} before accepting requests or backups`);
-        const restored = await restoreWorkspaceCheckpointToContainer(entityId, fresh, container, options);
+        // HTTP probe/file-transfer deadlines do not bound runtime recovery.
+        // Keep this operation and its renewing lease alive for the full restore.
+        const restored = await restoreWorkspaceCheckpointToContainer(entityId, fresh, container, {
+            ...options, timeoutMs: options.recoveryTimeoutMs || 900000,
+        });
         if (!restored.success || restored.skipped) throw new Error('Workspace backup restoration did not complete');
         await lease.renew();
         lease.assertOwned();
-        await reconfigureForEntity(entityId, fresh, container, backend, {
+        await reconfigureForEntity(entityId, fresh, {
+            ...container,
+            // Restoring files never replaces the running container image.
+            imageVersion: expected.imageVersion || null,
+        }, backend, {
             ...options, recoverRuntime: false, destroyOnFailure: false, forceEnvRewrite: true, lease,
         });
         return { success: true, entityConfig: await loadEntityConfig(entityId, { fresh: true }) };
@@ -3057,7 +3170,9 @@ async function reconfigureForEntity(entityId, entityConfig, container, backend, 
             status: 'running',
             provisionedAt: new Date(),
             claimedFromPool,
-            imageVersion: container.imageVersion || config.get('workspaceImageVersion') || null,
+            // New/claimed containers supply their image identity. Unknown must
+            // stay unknown rather than claiming the configured rollout target.
+            imageVersion: container.imageVersion || null,
             ...getWorkspaceCheckpointMetadata(previousWorkspace),
         };
         if (shareName) {
@@ -3451,20 +3566,25 @@ async function wakeWorkspace(entityId, entityConfig) {
 /**
  * Poll a workspace's /health endpoint until it responds OK.
  */
-async function waitForHealth(baseUrl, maxWaitMs) {
-    const start = Date.now();
-    const interval = 1000;
+async function waitForHealth(baseUrl, maxWaitMs, { backoff = false, onPoll } = {}) {
+    const deadline = Date.now() + maxWaitMs;
+    let interval = 1000;
 
-    while (Date.now() - start < maxWaitMs) {
+    while (Date.now() < deadline) {
+        onPoll?.();
         try {
-            const res = await fetch(`${baseUrl}/health`, {
-                signal: AbortSignal.timeout(3000),
+            const res = await fetch(`${baseUrl.replace(/\/$/, '')}/health`, {
+                signal: AbortSignal.timeout(Math.max(1, Math.min(3000, deadline - Date.now()))),
             });
+            await res.body?.cancel();
             if (res.ok) return true;
         } catch {
             // Not ready yet
         }
-        await new Promise(r => setTimeout(r, interval));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise(r => setTimeout(r, Math.min(interval, remaining)));
+        if (backoff) interval = Math.min(interval * 2, 5000);
     }
 
     return false;
@@ -4260,7 +4380,8 @@ async function reapAciWorkspaceInventory({ backend, redis, now, idleTimeoutMs, c
                 // Its old IP may be reassigned: do not send workspace credentials
                 // or attempt bootstrap reconfiguration at that stale address.
                 const runtimeUnavailable = ['Failed', 'Stopped', 'Succeeded', 'Terminated'].includes(container.instanceViewState)
-                    || (container.ip === null && !container.fqdn);
+                    || (container.ip === null && !container.fqdn)
+                    || (container.ip === '0.0.0.0' && !container.fqdn);
                 if (runtimeUnavailable) {
                     decisionLog.jobsCheck = serializeJobsCheckForReaperLog({
                         attempted: false,
@@ -4400,6 +4521,7 @@ async function getWorkspaceBackgroundJobsStatus(entityConfig) {
             authRecovered,
         } = await fetchWorkspaceJsonWithAuthRecovery(entityConfig?.id, entityConfig, '/shell/jobs', {
             timeoutMs: 10_000,
+            allowAuthRecovery: false,
         });
 
         if (!response.ok) {

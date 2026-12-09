@@ -1,6 +1,7 @@
 import { executeReplicateTranscription } from "./shared/transcribe_replicate/pathway.js";
 
 export default {
+    usesContextMemory: false,
     prompt: `{{text}}`,
     model: `oai-whisper`,
     inputParameters: {

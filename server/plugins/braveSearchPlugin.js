@@ -88,7 +88,7 @@ class BraveSearchPlugin extends ModelPlugin {
         cortexRequest.params = requestParameters.params;
         cortexRequest.method = 'GET';
         cortexRequest.searchCache = { provider: 'brave', refresh: parameters?.searchRefresh === true,
-            maxAgeMs: parameters?.searchMaxAgeSeconds === undefined ? undefined : Number(parameters.searchMaxAgeSeconds) * 1000 };
+            maxAgeMs: Number.isFinite(parameters?.searchMaxAgeSeconds) ? parameters.searchMaxAgeSeconds * 1000 : undefined };
 
         return this.executeRequest(cortexRequest);
     }

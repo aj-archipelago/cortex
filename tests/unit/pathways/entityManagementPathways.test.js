@@ -1,6 +1,7 @@
 import test from 'ava';
 import { config } from '../../../config.js';
 import { getEntityStore } from '../../../lib/MongoEntityStore.js';
+import { encryptSecret } from '../../../lib/secretCrypto.js';
 import sysEntityUpdate from '../../../pathways/system/entity/sys_entity_update.js';
 import sysEntityUpsertPersonal from '../../../pathways/system/entity/sys_entity_upsert_personal.js';
 import storeSecret from '../../../pathways/system/entity/tools/sys_tool_store_secret.js';
@@ -20,8 +21,11 @@ const stubEntityStore = (overrides = {}) => {
 };
 
 const stubConfigGet = (handler) => {
-    const originalGet = config.get;
-    config.get = handler;
+    const originalGet = config.get.bind(config);
+    config.get = (key) => {
+        const result = handler(key);
+        return result !== undefined ? result : originalGet(key);
+    };
     return () => {
         config.get = originalGet;
     };
@@ -29,12 +33,20 @@ const stubConfigGet = (handler) => {
 
 test.serial('sys_entity_update updates owned entity name, reasoning effort, and secrets', async t => {
     let persisted;
+    const testKey = 'a'.repeat(64);
+    const restoreConfig = stubConfigGet((key) => {
+        if (key === 'redisEncryptionKey') return testKey;
+        return undefined;
+    });
+    t.teardown(restoreConfig);
+    const encryptedOld = encryptSecret('keep', testKey);
+    const encryptedRemove = encryptSecret('delete', testKey);
     const restore = stubEntityStore({
         getEntity: async () => ({
             id: 'entity-1',
             name: 'Jarvis',
             assocUserIds: ['user-1'],
-            secrets: { OLD_TOKEN: 'keep', REMOVE_ME: 'delete' },
+            secrets: { OLD_TOKEN: encryptedOld, REMOVE_ME: encryptedRemove },
             workspace: { status: 'stopped' },
         }),
         upsertEntity: async (entity) => {
@@ -62,10 +74,10 @@ test.serial('sys_entity_update updates owned entity name, reasoning effort, and 
         name: 'Jarvis Prime',
         reasoningEffort: 'high',
     });
-    t.deepEqual(persisted.secrets, {
-        OLD_TOKEN: 'keep',
-        API_TOKEN: 'new-value',
-    });
+    t.is(persisted.secrets.OLD_TOKEN, encryptedOld);
+    t.truthy(persisted.secrets.API_TOKEN);
+    t.not(persisted.secrets.API_TOKEN, 'new-value');
+    t.is(persisted.secrets.REMOVE_ME, undefined);
 });
 
 test.serial('sys_entity_update rejects updates from non-associated users', async t => {
@@ -113,8 +125,9 @@ test.serial('sys_entity_upsert_personal creates a Jarvis personal entity by defa
 
 test.serial('StoreSecret stores a secret on the entity and annotates resolver tool usage', async t => {
     let persisted;
+    const testKey = 'b'.repeat(64);
     const restoreConfig = stubConfigGet((key) => {
-        if (key === 'redisEncryptionKey') return null;
+        if (key === 'redisEncryptionKey') return testKey;
         return undefined;
     });
     t.teardown(restoreConfig);
@@ -144,10 +157,9 @@ test.serial('StoreSecret stores a secret on the entity and annotates resolver to
 
     t.true(result.success);
     t.deepEqual(result.secretKeys, ['EXISTING_TOKEN', 'API_TOKEN']);
-    t.deepEqual(persisted.secrets, {
-        EXISTING_TOKEN: 'old',
-        API_TOKEN: 'secret-value',
-    });
+    t.is(persisted.secrets.EXISTING_TOKEN, 'old');
+    t.truthy(persisted.secrets.API_TOKEN);
+    t.not(persisted.secrets.API_TOKEN, 'secret-value');
     t.deepEqual(JSON.parse(resolver.tool), {
         toolUsed: 'StoreSecret',
         action: 'store',
@@ -160,8 +172,9 @@ test('StoreSecret tool definition is explicitly system-scoped', t => {
     t.is(definition.category, 'system');
     t.is(definition.function.name, 'StoreSecret');
     t.true(definition.function.description.includes('/workspace/.env'));
-    t.true(definition.function.description.includes('without handling plaintext again'));
+    t.true(definition.function.description.includes('Secrets form'));
     t.true(definition.function.parameters.properties.name.description.includes('GITHUB_TOKEN'));
+    t.true(definition.function.parameters.properties.value.writeOnly);
     t.deepEqual(definition.function.parameters.required, ['name', 'userMessage']);
 });
 
@@ -175,6 +188,5 @@ test('StoreSecret rejects invalid names with concrete guidance', async t => {
     }));
 
     t.false(result.success);
-    t.true(result.error.includes('UPPER_SNAKE_CASE'));
-    t.true(result.error.includes('GITHUB_TOKEN'));
+    t.regex(result.error, /Secret names must use/i);
 });

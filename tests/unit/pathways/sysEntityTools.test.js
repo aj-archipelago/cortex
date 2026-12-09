@@ -1,4 +1,5 @@
 import test from 'ava';
+import { isAgentToolAvailable, CONCIERGE_AGENT_TOOL_NAMES } from '../../../lib/mediaAgentTools.js';
 import {
     getAlwaysVisibleLocalToolDefinitions,
     getToolsForEntity,
@@ -23,7 +24,7 @@ test('lazy local tool search keeps WorkspaceSSH always visible', (t) => {
 
     const visible = getAlwaysVisibleLocalToolDefinitions(tools);
 
-    t.deepEqual(visible.map(tool => tool.function.name), ['WorkspaceSSH']);
+    t.deepEqual(visible.map(tool => tool.function.name), ['WorkspaceSSH', 'SearchInternet']);
 });
 
 test('default entity does not expose WorkspaceSSH even with wildcard tools', (t) => {
@@ -42,7 +43,7 @@ test('default entity does not expose WorkspaceSSH even with wildcard tools', (t)
     t.false('workspacessh' in entityTools);
     t.true(toolNames.includes('SearchInternet'));
     t.false(toolNames.includes('WorkspaceSSH'));
-    t.deepEqual(getAlwaysVisibleLocalToolDefinitions(entityTools), []);
+    t.deepEqual(getAlwaysVisibleLocalToolDefinitions(entityTools).map(tool => tool.function.name), ['SearchInternet']);
 });
 
 test('personal entity keeps WorkspaceSSH when explicitly available', (t) => {
@@ -86,4 +87,17 @@ test('internal system entities do not get an inbox tool', (t) => {
         customTools: { notifyuser: toolEntry('NotifyUser') },
     });
     t.falsy(entityTools.notifyuser);
+});
+
+ test('specialist administration remains discoverable without an unconditional schema', t => {
+    const tools = { createassistant: toolEntry('CreateAssistant'), startassistantteam: toolEntry('StartAssistantTeam'), readassistanttasks: toolEntry('ReadAssistantTasks'), loadskill: toolEntry('LoadSkill') };
+    t.deepEqual(getAlwaysVisibleLocalToolDefinitions(tools).map(tool => tool.function.name), ['ReadAssistantTasks', 'LoadSkill']);
+    t.truthy(tools.createassistant); t.truthy(tools.startassistantteam);
+});
+
+test('applets can discover LoadSkill without gaining other personal gateway tools', t => {
+    const {entityTools} = getToolsForEntity({tools: ['*'], customTools: { loadskill: toolEntry('LoadSkill'), editskill: toolEntry('EditSkill'), media: toolEntry('Media') }});
+    const available = Object.keys(entityTools).filter(name => isAgentToolAvailable(name, {hasAgentGateway: true, skillsOnly: true}));
+    t.deepEqual(available.filter(name => CONCIERGE_AGENT_TOOL_NAMES.has(name)), ['loadskill']);
+    t.true(getAlwaysVisibleLocalToolDefinitions(entityTools).some(tool => tool.function.name === 'LoadSkill'));
 });

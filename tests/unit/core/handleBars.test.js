@@ -11,6 +11,20 @@ test('stripHTML', (t) => {
     t.is(result, expectedResult);
 });
 
+test('stripHTML parses quoted attributes and removes executable element contents', t => {
+    t.is(HandleBars.helpers.stripHTML('<p title="1 > 0">Tom &amp; Ada</p><script>alert(1)</script><style>body{display:none}</style>'), 'Tom & Ada');
+    t.is(HandleBars.helpers.stripHTML(null), '');
+});
+
+test('stripHTML cannot reconstruct executable tags when rendered in a template', t => {
+    const render = HandleBars.compile('{{stripHTML value}}');
+    for (const value of ['<<script>script>alert(1)<</script>/script>', '&lt;img src=x onerror=alert(1)&gt;', '<p title=">">safe</p>']) {
+        const output = render({ value });
+        t.false(/<(?:script|img)\b/i.test(output));
+    }
+    t.is(render({ value: '<b>1 &lt; 2 &amp; 3</b>' }), '1 &lt; 2 &amp; 3');
+});
+
 test('now', (t) => {
     const expectedResult = new Date().toISOString();
 

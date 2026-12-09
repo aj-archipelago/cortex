@@ -40,6 +40,30 @@ describe('shell', () => {
             assert.equal(result.killed, true);
         });
 
+        it('stops child work before returning a timeout receipt', async () => {
+            const marker = TEST_DIR + '/child-finished';
+            await fs.rm(marker, {force: true});
+            const result = await execSync('(sleep 0.5 && touch child-finished) & wait', {cwd: TEST_DIR, timeout: 150});
+            assert.equal(result.killed, true);
+            await new Promise(resolve => setTimeout(resolve, 550));
+            await assert.rejects(fs.stat(marker), {code: 'ENOENT'});
+        });
+
+        it('stops foreground pipeline children on caller disconnect', async () => {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 250);
+            try {
+                const result = await execSync('sleep 4 | cat; echo unexpected', {
+                    cwd: TEST_DIR, timeout: 5000, signal: controller.signal,
+                });
+                assert.equal(result.killed, true);
+                assert.equal(result.exitCode, -1);
+                assert.ok(result.durationMs < 3000, 'children kept the output pipes open');
+            } finally {
+                clearTimeout(timer);
+            }
+        });
+
         it('handles pipelines', async () => {
             const result = await execSync('echo "a b c" | tr " " "\\n" | wc -l', { cwd: TEST_DIR });
             assert.equal(result.success, true);

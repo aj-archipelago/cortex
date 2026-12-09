@@ -8,6 +8,8 @@
 // stores workspace checkpoints in Blob Storage and restores them into a warm
 // container when the workspace is needed again.
 
+import { isIP } from 'node:net';
+import { isUsableACIWorkspaceUrl } from './workspaceAddress.js';
 import { config } from '../../../../../../config.js';
 import logger from '../../../../../../lib/logger.js';
 import ContainerBackend from './ContainerBackend.js';
@@ -252,9 +254,10 @@ export default class ACIBackend extends ContainerBackend {
     _getContainerGroupUrl(containerGroup) {
         const ip = containerGroup.ipAddress?.ip;
         const fqdn = containerGroup.ipAddress?.fqdn;
-        return ip
-            ? `http://${ip}:3100`
-            : (fqdn ? `http://${fqdn}:3100` : null);
+        const ipVersion = typeof ip === 'string' ? isIP(ip) : 0;
+        const host = ipVersion === 6 ? `[${ip}]` : (ipVersion === 4 ? ip : null);
+        const candidates = [host && `http://${host}:3100`, fqdn && `http://${fqdn}:3100`];
+        return candidates.find(isUsableACIWorkspaceUrl) || null;
     }
 
     async stop(containerId, containerName) {

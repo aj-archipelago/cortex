@@ -184,3 +184,17 @@ and needs only a folder selection; those folders permit reading and editing.
 The desktop interface uses the public Concierge logo, system fonts, and the
 same Lucide folder icon as the web application. See the helper application's
 README for asset attribution and build instructions.
+
+## Desktop control
+
+Choose **Connect and set up desktop control** when pairing, or **Set up desktop control** in Companion on an already paired computer. Setup displays the account and site, walks through the required OS permissions and verifies a local capture. Choose **Done** to return to the desktop. The grant survives app restarts, new chats and relay reconnects for the same pairing. Existing installations that allowed individual sessions must opt in once.
+
+Opening Companion settings or a shell approval, locking the screen, suspending, pausing or disconnecting ends the active frame. The next session begins with a fresh screenshot. **Turn off** in Settings or **Stop desktop sharing** in the menu revokes the saved grant. Ctrl+Alt+Esc also revokes access during sharing when available.
+
+The Computer tool returns a screenshot after each action. Start with `screenshot`, optionally specifying a `display_id` from a previous observation. Send the returned `frame_id` with the next click, double-click, move, drag, scroll, key chord, typed text or wait. Coordinates are pixels in the returned image. A new observation, a display reconfiguration or another action invalidates the previous frame. If delivery fails after input, take a fresh screenshot before retrying.
+
+On macOS, start the installed copy in Applications. Companion opens Screen & System Audio Recording and then the mouse and keyboard permission in System Settings. macOS calls the latter Device Control and Data Access on version 27 and Accessibility on earlier versions. Companion stays in the Dock and checks for permission while System Settings is open. If the switch is already on and setup is still waiting, choose **Restart and check again**. If the same permission still fails after relaunch, **Renew permission and reopen** clears just that app permission and macOS asks again. **Test screenshot locally** discards the image and shows its dimensions. Desktop setup uses no shell or external volumes. Keychain stores the pairing. Unsigned ad-hoc macOS builds require manual updates and Gatekeeper approval; macOS can ask for permissions again after an unsigned update. Distribution builds require code signing and notarization.
+
+Windows uses native input on the interactive desktop. Linux requires X11 and xdotool for layout-based typing. Unicode insertion on X11 briefly uses the clipboard. Companion restores supported contents locally and leaves a clipboard changed by the user alone. Desktop control is for interactive requests to the paired account. When checking a Concierge applet, open its saved draft preview in Concierge so observations cover the canvas and its controls.
+
+To exercise actual input on Linux, run `npm --prefix helper-apps/concierge-companion run test:desktop` from the repository root with Electron dependencies, Xvfb, xauth and xdotool installed. The smoke test opens a fixture on its own virtual display and verifies pixels, pointer events, key chords, English and Arabic text, scrolling and clipboard restoration.

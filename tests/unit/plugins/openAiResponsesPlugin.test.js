@@ -507,6 +507,29 @@ test('normalizeResponsesApiInput should convert assistant tool calls and tool ou
     ]);
 });
 
+test('execute decodes named tool choices transported through GraphQL String parameters', async t => {
+    const plugin = createMockPlugin();
+    const prompt = new Prompt({ messages: [{ role: 'user', content: '{{{text}}}' }] });
+    const tools = JSON.stringify([{ type: 'function', function: {
+        name: 'search', parameters: { type: 'object', properties: {} }
+    } }]);
+    let dispatched;
+    plugin.executeRequest = async request => { dispatched = request.data; };
+
+    for (const choice of [
+        { type: 'function', function: { name: 'search' } },
+        { type: 'function', name: 'search' },
+    ]) {
+        await plugin.execute('Search', { tools, tool_choice: JSON.stringify(choice) }, prompt, {});
+        t.deepEqual(dispatched.tool_choice, { type: 'function', name: 'search' });
+        t.is(dispatched.tools[0].name, 'search');
+    }
+
+    for (const choice of ['auto', 'none', 'required']) {
+        await plugin.execute('Search', { tools, tool_choice: choice }, prompt, {});
+        t.is(dispatched.tool_choice, choice);
+    }
+});
 test('execute should prefer raw responses_input_json passthrough over rebuilt messages', async t => {
     const plugin = createMockPlugin();
     let capturedRequestData;
@@ -1009,3 +1032,22 @@ test('extractTitleFromUrl should extract domain as fallback title', t => {
     t.is(plugin.extractTitleFromUrl('https://docs.python.org/3/tutorial'), 'docs.python.org');
     t.is(plugin.extractTitleFromUrl('invalid-url'), 'invalid-url');
 });
+
+for (const [label, levels, map, requested, expected] of [
+    ['GPT-6 xhigh', ['low', 'medium', 'high', 'xhigh', 'max'], {}, 'xhigh', 'xhigh'],
+    ['GPT-6 max', ['low', 'medium', 'high', 'xhigh', 'max'], {}, 'max', 'max'],
+    ['mapped xhigh', ['low', 'medium', 'high'], { xhigh: 'high' }, 'xhigh', 'high'],
+    ['capped max', ['low', 'medium', 'high'], {}, 'max', 'high'],
+    ['future metadata', ['low', 'ultra'], {}, 'ultra', 'ultra'],
+]) {
+    test(`execute forwards effective effort: ${label}`, async t => {
+        const plugin = createMockPlugin();
+        plugin.model.metadata = { supportedReasoningEfforts: levels };
+        plugin.model.reasoningEffortMap = map;
+        let data;
+        plugin.getRequestParameters = async () => ({ reasoning: { effort: requested, summary: 'auto' }, messages: [{ role: 'user', content: 'Hello' }] });
+        plugin.executeRequest = async request => { data = request.data; return { output_text: 'OK' }; };
+        await plugin.execute('Hello', {}, null, {});
+        t.deepEqual(data.reasoning, { effort: expected, summary: 'auto' });
+    });
+}

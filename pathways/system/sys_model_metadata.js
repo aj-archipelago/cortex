@@ -1,5 +1,9 @@
-import { config } from '../../config.js';
-import { getModelGroup } from '../../lib/modelGroups.js';
+import { modelCatalogCategory } from "../../lib/modelCatalogCategory.js";
+import { config } from "../../config.js";
+import { getModelGroup } from "../../lib/modelGroups.js";
+import { modelEndpoints, pickGroupMember } from "../../lib/requestExecutor.js";
+import { modelResponsiveness } from "../../lib/modelResponsiveness.js";
+import { getCatalogReasoningMetadata } from "../../lib/reasoningEffort.js";
 
 // Map plugin type prefixes to provider names
 const TYPE_TO_PROVIDER = {
@@ -12,14 +16,6 @@ const TYPE_TO_PROVIDER = {
     'VEO': 'google',
 };
 
-// Map plugin type prefixes to categories
-const TYPE_TO_CATEGORY = {
-    'REPLICATE': 'image',
-    'VEO': 'video',
-    'OPENAI-DALLE': 'image',
-    'GEMINI-MUSIC': 'audio',
-    'GEMINI-TTS': 'tts',
-};
 
 // Fields safe to expose from model config
 const SAFE_FIELDS = [
@@ -40,11 +36,7 @@ export function inferProvider(type) {
 }
 
 export function inferCategory(type) {
-    if (!type) return 'chat';
-    for (const [prefix, category] of Object.entries(TYPE_TO_CATEGORY)) {
-        if (type.startsWith(prefix)) return category;
-    }
-    return 'chat';
+    return modelCatalogCategory({ type });
 }
 
 export function getPricingAliases(sourceConfig) {
@@ -53,6 +45,7 @@ export function getPricingAliases(sourceConfig) {
         if (typeof value === 'string' && value.trim()) aliases.add(value);
     };
 
+    for (const alias of sourceConfig?.restChatAliases || []) addAlias(alias);
     addAlias(sourceConfig?.params?.model);
 
     for (const endpoint of sourceConfig?.endpoints || []) {
@@ -69,8 +62,8 @@ export function buildMetadataEntry(modelId, sourceConfig, { isModelGroup = false
     const metadata = sourceConfig?.metadata;
     if (!metadata?.displayName) return null;
 
-    const type = sourceConfig.type || '';
-    const category = metadata.category || inferCategory(type);
+    const type = sourceConfig.type || "";
+    const category = modelCatalogCategory(sourceConfig);
     const entry = {
         modelId,
         displayName: metadata.displayName,
@@ -82,6 +75,9 @@ export function buildMetadataEntry(modelId, sourceConfig, { isModelGroup = false
     if (metadata.replacementModel) entry.replacementModel = metadata.replacementModel;
     if (metadata.isDefault) entry.isDefault = true;
     if (metadata.isAgentic) entry.isAgentic = true;
+    if (metadata.pickerFeatured !== undefined) entry.pickerFeatured = metadata.pickerFeatured === true;
+    if (Number.isFinite(metadata.pickerOrder)) entry.pickerOrder = metadata.pickerOrder;
+    if (metadata.pickerNote) entry.pickerNote = metadata.pickerNote;
     if (metadata.releaseStage) entry.releaseStage = metadata.releaseStage;
     if (metadata.isAvailable === false) {
         entry.isAvailable = false;
@@ -112,11 +108,17 @@ export function buildMetadataEntry(modelId, sourceConfig, { isModelGroup = false
     if (metadata.mediaInputModes) entry.mediaInputModes = metadata.mediaInputModes;
     if (metadata.preferredUrlFormat) entry.preferredUrlFormat = metadata.preferredUrlFormat;
     if (metadata.mediaToggles) entry.mediaToggles = metadata.mediaToggles;
-    if (metadata.availableResolutions) entry.availableResolutions = metadata.availableResolutions;
-    if (metadata.availableImageSizes) entry.availableImageSizes = metadata.availableImageSizes;
-    if (metadata.availableVoices) entry.availableVoices = metadata.availableVoices;
-    if (metadata.availableLanguages) entry.availableLanguages = metadata.availableLanguages;
-    if (metadata.supportedReasoningEfforts) entry.supportedReasoningEfforts = metadata.supportedReasoningEfforts;
+    if (metadata.availableResolutions)
+        entry.availableResolutions = metadata.availableResolutions;
+    if (metadata.availableImageSizes)
+        entry.availableImageSizes = metadata.availableImageSizes;
+    if (metadata.availableVoices)
+        entry.availableVoices = metadata.availableVoices;
+    if (metadata.availableLanguages)
+        entry.availableLanguages = metadata.availableLanguages;
+    if (category === "chat") {
+        Object.assign(entry, getCatalogReasoningMetadata(sourceConfig, config.get("models"), config.get("modelGroups") || {}));
+    }
     if (metadata.requiredEnv) {
         entry.requiredEnv = metadata.requiredEnv;
         const requirements = [metadata.requiredEnv].flat();
@@ -141,7 +143,8 @@ export function buildMetadataEntry(modelId, sourceConfig, { isModelGroup = false
 export default {
     prompt: [],
     inputParameters: {
-        category: '',
+        category: "",
+        includePerformance: false,
     },
     model: 'oai-gpt54-mini',
     executePathway: async ({ args }) => {
@@ -176,6 +179,14 @@ export default {
                 if (replacement && replacement.isAvailable !== false) {
                     entry.isDeprecated = true;
                     entry.replacementModel = replacementId;
+                }
+            }
+            if (args.includePerformance) {
+                for (const entry of models.filter(m => m.category === "chat")) {
+                    const selected = entry.isModelGroup ? pickGroupMember(allModelGroups[entry.modelId]) : entry.modelId;
+                    entry.responsiveness = entry.isAvailable === false
+                        ? { status: "unavailable" }
+                        : modelResponsiveness(modelEndpoints[selected]);
                 }
             }
             return JSON.stringify({ models, redirects });

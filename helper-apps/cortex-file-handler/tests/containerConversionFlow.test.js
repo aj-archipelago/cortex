@@ -6,7 +6,7 @@ import { fileURLToPath } from "url";
 import { v4 as uuidv4 } from "uuid";
 import axios from "axios";
 import FormData from "form-data";
-import XLSX from "xlsx";
+import XLSX from "../src/utils/xlsx.js";
 import { port } from "../src/start.js";
 import {
   uploadBlob,

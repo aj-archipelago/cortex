@@ -1,3 +1,4 @@
+import { resolveReasoningEffort } from '../../lib/reasoningEffort.js';
 import OpenAIVisionPlugin from './openAiVisionPlugin.js';
 import logger from '../../lib/logger.js';
 import { sanitizeBase64 } from '../../lib/util.js';
@@ -222,10 +223,9 @@ class GrokVisionPlugin extends OpenAIVisionPlugin {
 
         const reasoningEffort = parameters.reasoningEffort || this.promptParameters.reasoningEffort;
         if (reasoningEffort) {
-            const effort = String(reasoningEffort).toLowerCase();
-            const effortMap = this.model.reasoningEffortMap;
-            if (effortMap && effortMap[effort]) {
-                requestParameters.reasoning_effort = effortMap[effort];
+            if (this.model.reasoningEffortMap || this.model.metadata?.supportedReasoningEfforts) {
+                const effort = resolveReasoningEffort(this.model, String(reasoningEffort).toLowerCase());
+                if (effort) requestParameters.reasoning_effort = effort;
             }
         }
 

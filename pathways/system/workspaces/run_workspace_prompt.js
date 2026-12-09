@@ -23,6 +23,15 @@ export default {
         language: "English",
         model: "oai-gpt41", // Allow user to specify model
         reasoningEffort: "",
+        // Gemini: "application/json" or "text/plain" sets
+        // generationConfig.responseMimeType. Empty leaves it unset.
+        responseMimeType: "",
+        // Gemini: "low", "medium" or "high" (or MEDIA_RESOLUTION_*) sets
+        // generationConfig.mediaResolution. Empty leaves it unset.
+        mediaResolution: "",
+        // Gemini 1.5/2.5 and Gemini 3 reasoning vision: cache the system instruction and the leading file turn
+        // with Vertex explicit context caching (lib/geminiContextCache.js).
+        contextCache: false,
     },
 
     timeout: 600,

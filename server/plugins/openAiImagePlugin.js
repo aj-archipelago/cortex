@@ -1,3 +1,4 @@
+import { applyEndpointAuth } from '../../lib/azureAuthTokenHelper.js';
 // OpenAIImagePlugin.js
 import ModelPlugin from './modelPlugin.js';
 import axios from 'axios';
@@ -17,68 +18,46 @@ class OpenAIImagePlugin extends ModelPlugin {
         const { pathwayResolver } = cortexRequest;
         cortexRequest.data = JSON.stringify({ prompt: text });
 
-        let id;
         const { requestId } = pathwayResolver;
-
-        let callid;
-
-        try {
-            callid = requestDurationEstimator.startCall();
-            await this.executeRequest(cortexRequest);
-            id = cortexRequest.requestId;
-
-        } catch (error) {
-            const errMsg = `Error generating image: ${error?.message || error}`;
-            logger.error(errMsg);
-            return errMsg;
-        }
-
-        if (!parameters.async) {
-            return await this.getStatus(text, id, requestId, callid);
-        }
-        else {
-            this.getStatus(text, id, requestId, callid);
-        }
+        const callid = requestDurationEstimator.startCall();
+        const run = async () => {
+            try {
+                // Azure allocates an operation per successful submit. Only retry
+                // an explicit rate-limit rejection, never race a second submit.
+                cortexRequest.executionPolicy = { maxAttempts: 2, retryStatuses: [429], allowDuplicateRequests: false };
+                const operation = await this.executeRequest(cortexRequest);
+                if (!operation?.id) throw new Error('Azure returned no image operation ID');
+                return await this.getStatus(cortexRequest, operation.id, requestId, callid);
+            } catch (error) {
+                const message = `Error generating image: ${error?.message || error}`;
+                logger.error(message);
+                if (parameters.async) await publishRequestProgress({ requestId, status: 'failed', progress: 1, data: JSON.stringify({ error: message }) });
+                return message;
+            } finally {
+                requestDurationEstimator.endCall(callid);
+            }
+        };
+        if (!parameters.async) return run();
+        void run().catch(error => logger.error(error.message));
     }
 
-    async getStatus(text, id, requestId, callid) {
-        // get the post URL which is used to send the request
-        const url = this.requestUrl(text);
-
-        // conver it to the GET URL which is used to check the status
-        const statusUrl = url.replace("images/generations:submit", `operations/images/${id}`);
-        let status;
-        let attemptCount = 0;
-        let data = null;
-
-        do {
-            const response = (await axios.get(statusUrl, { cache: false, headers: { ...this.model.headers } })).data;
-            status = response.status;
-            let progress = 
-                requestDurationEstimator.calculatePercentComplete(callid);
-
-            if (status === "succeeded") {
-                progress = 1;
-                data = JSON.stringify(response);
-            }
-
-            await publishRequestProgress({
-                    requestId,
-                    status,
-                    progress,
-                    data,
-            });
-
-            if (status === "succeeded") {
-                requestDurationEstimator.endCall(callid);
-                break;
-            }
-            // sleep for 5 seconds
-            await new Promise(resolve => setTimeout(resolve, 2000));
+    async getStatus({url, headers, selectedEndpoint}, operationId, requestId, callid) {
+        const statusUrl = new URL(url);
+        statusUrl.pathname = statusUrl.pathname.replace(/images\/generations:submit$/, `operations/images/${encodeURIComponent(operationId)}`);
+        for (let attempt = 0; attempt < 31; attempt++) {
+            const response = (await axios.get(statusUrl.href, {
+                cache: false,
+                headers: await applyEndpointAuth(selectedEndpoint, headers, { azureAuthTokenHelper: this.config.get('azureAuthTokenHelper') }),
+            })).data;
+            const { status } = response;
+            if (['failed', 'canceled', 'cancelled'].includes(status)) throw new Error(response.error?.message || status);
+            const complete = status === 'succeeded';
+            const data = complete ? JSON.stringify(response) : null;
+            await publishRequestProgress({ requestId, status, progress: complete ? 1 : requestDurationEstimator.calculatePercentComplete(callid), data });
+            if (complete) return data;
+            if (attempt < 30) await new Promise(resolve => setTimeout(resolve, 2000));
         }
-        while (status !== "succeeded" && attemptCount++ < 30);
-
-        return data;
+        throw new Error('Image operation did not finish before the polling deadline');
     }
 }
 

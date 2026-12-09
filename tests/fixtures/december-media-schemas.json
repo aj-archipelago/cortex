@@ -1,0 +1,616 @@
+{
+  "minimax/h3": {
+    "version": "f8ae58467e7bc110d6db20bbc23de5bf2dbf8e8a517a4a567a51753969355af1",
+    "Input": {
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "ratio": {
+          "enum": [
+            "adaptive",
+            "21:9",
+            "16:9",
+            "4:3",
+            "1:1",
+            "3:4",
+            "9:16"
+          ],
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "duration": {
+          "enum": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "type": "integer"
+        },
+        "resolution": {
+          "enum": [
+            "768P",
+            "2K"
+          ],
+          "type": "string"
+        },
+        "last_frame_image": {
+          "type": "string"
+        },
+        "first_frame_image": {
+          "type": "string"
+        },
+        "reference_audio_urls": {
+          "type": "array"
+        },
+        "reference_image_urls": {
+          "type": "array"
+        },
+        "reference_video_urls": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  "minimax/h3-lite": {
+    "version": "fcebd2aaccf66ef7aed663111e8223e2edb3f25da4a0ad2adc576bc9d25a1c7d",
+    "Input": {
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "ratio": {
+          "enum": [
+            "21:9",
+            "16:9",
+            "4:3",
+            "1:1",
+            "3:4",
+            "9:16"
+          ],
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "duration": {
+          "enum": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "type": "integer"
+        },
+        "resolution": {
+          "enum": [
+            "480P",
+            "768P"
+          ],
+          "type": "string"
+        },
+        "last_frame_image": {
+          "type": "string"
+        },
+        "first_frame_image": {
+          "type": "string"
+        },
+        "reference_audio_urls": {
+          "type": "array"
+        },
+        "reference_image_urls": {
+          "type": "array"
+        },
+        "reference_video_urls": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  "minimax/h3-highspeed": {
+    "version": "fd8523f00e13961d272b3f999aa528453fe811ceeff23ae09e52573c89c5b021",
+    "Input": {
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "ratio": {
+          "enum": [
+            "adaptive",
+            "21:9",
+            "16:9",
+            "4:3",
+            "1:1",
+            "3:4",
+            "9:16"
+          ],
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "duration": {
+          "enum": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "type": "integer"
+        },
+        "last_frame_image": {
+          "type": "string"
+        },
+        "first_frame_image": {
+          "type": "string"
+        },
+        "reference_audio_urls": {
+          "type": "array"
+        },
+        "reference_image_urls": {
+          "type": "array"
+        },
+        "reference_video_urls": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  "kwaivgi/kling-v4.0": {
+    "version": "2fd1be5782247139e82889bfdc5c3b27cedf50228e6ac5fc8bd14bbc618bbf4c",
+    "Input": {
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "prompt": {
+          "type": "string"
+        },
+        "duration": {
+          "type": "integer",
+          "maximum": 30,
+          "minimum": 3
+        },
+        "end_image": {
+          "type": "string"
+        },
+        "base_video": {
+          "type": "string"
+        },
+        "resolution": {
+          "enum": [
+            "720p",
+            "1080p"
+          ],
+          "type": "string"
+        },
+        "start_image": {
+          "type": "string"
+        },
+        "aspect_ratio": {
+          "enum": [
+            "16:9",
+            "9:16",
+            "1:1",
+            "21:9"
+          ],
+          "type": "string"
+        },
+        "middle_images": {
+          "type": "array"
+        },
+        "reference_images": {
+          "type": "array"
+        },
+        "reference_videos": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  "kwaivgi/kling-v4-flash": {
+    "version": "3b192770af1afe5925a5301112915504d0e8baf95a97ce0b2818f3be36c46628",
+    "Input": {
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "prompt": {
+          "type": "string"
+        },
+        "duration": {
+          "type": "integer",
+          "maximum": 20,
+          "minimum": 3
+        },
+        "base_video": {
+          "type": "string"
+        },
+        "start_image": {
+          "type": "string"
+        },
+        "aspect_ratio": {
+          "enum": [
+            "16:9",
+            "9:16",
+            "1:1",
+            "21:9"
+          ],
+          "type": "string"
+        },
+        "reference_images": {
+          "type": "array"
+        },
+        "reference_videos": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  "openai/gpt-image-2.6-flare": {
+    "version": "00b3919d8afc6494f8f2b8e76d6e5c75fdd5b96ca8e51e7efa7a781343dc40e5",
+    "Input": {
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "prompt": {
+          "type": "string"
+        },
+        "quality": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "auto"
+          ],
+          "type": "string"
+        },
+        "svg_model": {
+          "enum": [
+            "gpt-5.6-terra",
+            "gpt-6-astra",
+            "gpt-5.5",
+            "gpt-5.4",
+            "gpt-6-luna"
+          ],
+          "type": "string"
+        },
+        "background": {
+          "enum": [
+            "auto",
+            "transparent",
+            "opaque"
+          ],
+          "type": "string"
+        },
+        "complexity": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "type": "string"
+        },
+        "moderation": {
+          "enum": [
+            "auto",
+            "low"
+          ],
+          "type": "string"
+        },
+        "frame_count": {
+          "type": "integer",
+          "maximum": 16,
+          "minimum": 2
+        },
+        "aspect_ratio": {
+          "enum": [
+            "1:1",
+            "3:2",
+            "2:3",
+            "4:3",
+            "3:4",
+            "16:9",
+            "9:16",
+            "auto",
+            "1024x1024",
+            "1536x1024",
+            "1024x1536",
+            "1536x1152",
+            "1152x1536",
+            "2048x2048",
+            "2048x1152",
+            "1152x2048",
+            "3840x2160",
+            "2160x3840"
+          ],
+          "type": "string"
+        },
+        "input_images": {
+          "type": "array"
+        },
+        "output_format": {
+          "enum": [
+            "png",
+            "jpeg",
+            "webp",
+            "gif",
+            "svg"
+          ],
+          "type": "string"
+        },
+        "number_of_images": {
+          "type": "integer",
+          "maximum": 10,
+          "minimum": 1
+        },
+        "frame_duration_ms": {
+          "type": "integer",
+          "maximum": 2000,
+          "minimum": 20
+        },
+        "output_compression": {
+          "type": "integer",
+          "maximum": 100,
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "openai/gpt-image-2.6-sunburst": {
+    "version": "5d88b4386b5d588d192dff3cfb7ec0e5e39e919ec607c36b538ed54caff3f5d1",
+    "Input": {
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "prompt": {
+          "type": "string"
+        },
+        "quality": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "auto"
+          ],
+          "type": "string"
+        },
+        "svg_model": {
+          "enum": [
+            "gpt-5.6-terra",
+            "gpt-6-astra",
+            "gpt-5.5",
+            "gpt-5.4",
+            "gpt-6-luna"
+          ],
+          "type": "string"
+        },
+        "background": {
+          "enum": [
+            "auto",
+            "transparent",
+            "opaque"
+          ],
+          "type": "string"
+        },
+        "complexity": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "type": "string"
+        },
+        "moderation": {
+          "enum": [
+            "auto",
+            "low"
+          ],
+          "type": "string"
+        },
+        "frame_count": {
+          "type": "integer",
+          "maximum": 16,
+          "minimum": 2
+        },
+        "aspect_ratio": {
+          "enum": [
+            "1:1",
+            "3:2",
+            "2:3",
+            "4:3",
+            "3:4",
+            "16:9",
+            "9:16",
+            "auto",
+            "1024x1024",
+            "1536x1024",
+            "1024x1536",
+            "1536x1152",
+            "1152x1536",
+            "2048x2048",
+            "2048x1152",
+            "1152x2048",
+            "3840x2160",
+            "2160x3840"
+          ],
+          "type": "string"
+        },
+        "input_images": {
+          "type": "array"
+        },
+        "output_format": {
+          "enum": [
+            "png",
+            "jpeg",
+            "webp",
+            "gif",
+            "svg"
+          ],
+          "type": "string"
+        },
+        "number_of_images": {
+          "type": "integer",
+          "maximum": 10,
+          "minimum": 1
+        },
+        "frame_duration_ms": {
+          "type": "integer",
+          "maximum": 2000,
+          "minimum": 20
+        },
+        "output_compression": {
+          "type": "integer",
+          "maximum": 100,
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "ideogram-ai/ideogram-4-6-precise-edit": {
+    "version": "31d6d99347cb05faa89ab58c74660e49586cd174b87731405ae771d726d99740",
+    "Input": {
+      "required": [
+        "prompt",
+        "image"
+      ],
+      "properties": {
+        "mask": {
+          "type": "string"
+        },
+        "seed": {
+          "type": "integer",
+          "maximum": 2147483647
+        },
+        "image": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "quality": {
+          "enum": [
+            "very_low",
+            "low",
+            "medium",
+            "high"
+          ],
+          "type": "string"
+        },
+        "num_images": {
+          "type": "integer",
+          "maximum": 8,
+          "minimum": 1
+        },
+        "context_window": {
+          "type": "string"
+        },
+        "reference_images": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  "prunaai/p-video-2-pro-lipsync": {
+    "version": "1a1d2d64f1906ec7bee532f1c952bd6496ffb4a0bd851e53eb7ce12b609384d6",
+    "Input": {
+      "required": [
+        "video",
+        "audio"
+      ],
+      "properties": {
+        "seed": {
+          "type": "integer"
+        },
+        "audio": {
+          "type": "string"
+        },
+        "video": {
+          "type": "string"
+        },
+        "enable_safety_filter": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "google/gemini-omni-1.2-flash": {
+    "version": "34bf4fcea8466dba8b6a268ee5f8adaafbc30fcef3f0b99223eb07fa03edf74f",
+    "Input": {
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "image": {
+          "type": "string"
+        },
+        "video": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "duration": {
+          "type": "integer",
+          "maximum": 15,
+          "minimum": 3
+        },
+        "last_frame": {
+          "type": "string"
+        },
+        "resolution": {
+          "enum": [
+            "360p",
+            "720p",
+            "1080p",
+            "4k"
+          ],
+          "type": "string"
+        },
+        "aspect_ratio": {
+          "enum": [
+            "16:9",
+            "9:16"
+          ],
+          "type": "string"
+        },
+        "reference_images": {
+          "type": "array"
+        }
+      }
+    }
+  }
+}

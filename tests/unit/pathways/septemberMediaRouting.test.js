@@ -165,7 +165,7 @@ test("new video adapters preserve frame order and reject unsupported media", (t)
   t.throws(() =>
     build("p-video-2-pro", { inputAudio: ["https://example.com/a.mp3"] }),
   );
-  t.throws(() => build("p-video-2-pro", { resolution: "1080p" }));
+  t.throws(() => build("p-video-2-pro", { resolution: "8K" }));
   const audio = build("p-video-2", {
     inputAudio: ["https://example.com/a.mp3"],
     duration: 5,

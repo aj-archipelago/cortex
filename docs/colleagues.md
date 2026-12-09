@@ -26,7 +26,7 @@ The Cortex delivery pathway is service-to-service on the existing internal Corte
 
 ## Paired rollout
 
-Web may be staged operator-only for gateway canaries; public access waits for assignment-aware workers and old-revision retirement.
+Colleague-assigned jobs require assignment-aware consumers. Stage the web gateway for canaries and keep colleague task creation gated until incompatible workers have retired.
 
 1. Validate and deploy Cortex first, including the new pathways and entity persistence fields.
 2. Deploy Concierge workers with assignment-aware execution and outbox delivery.
@@ -80,3 +80,5 @@ The material context is derived server-side from the entity ID as `applet-shared
 The tool-free `sys_assistant_draft` pathway generates editable name, description and instructions from a role description. It neither saves a definition nor grants authority. Recruitment requires an existing accessible ID; it never creates permanent identities.
 
 Changes are read on subsequent invocations, not pinned across an entire project. Revocation and archive prevent later starts and material authorization; they do not retract already loaded instructions, issued short-lived grants, completed work or copied files. Existing runs may finish. Test shared assistant execution with two users before a paired deployment.
+
+Task-created specialists persist across team runs. Creation checks the owner’s existing colleague names, including paused and archived colleagues, and compares names after Unicode normalization, conversion to lowercase, and whitespace normalization. Simultaneous tasks proposing the same role can create one assistant. Teams can recruit an existing active specialist by ID. The owner can archive or reactivate a colleague in Assistants.

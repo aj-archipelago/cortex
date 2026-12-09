@@ -5,6 +5,90 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import WebSocket from 'ws';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createLocalShellExecutor, SHELL_PERMISSION_MODES } from './shell.js';
+
+import { computerTool, createComputerSession } from './computer.js';
+
+export const READ_ONLY_FILE_TOOLS = new Set([
+    'read_file',
+    'read_text_file',
+    'read_media_file',
+    'read_multiple_files',
+    'list_directory',
+    'list_directory_with_sizes',
+    'directory_tree',
+    'search_files',
+    'get_file_info',
+    'list_allowed_directories',
+]);
+
+function compactText(text, maxLen) {
+    if (typeof text !== 'string') return '';
+    const single = text.replace(/\s+/g, ' ').trim();
+    if (single.length <= maxLen) return single;
+    const sentenceEnd = single.indexOf('. ');
+    if (sentenceEnd > 20 && sentenceEnd + 1 <= maxLen) {
+        return single.slice(0, sentenceEnd + 1);
+    }
+    return `${single.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function compactSchema(schema) {
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+        return schema;
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(schema)) {
+        if (k === '$schema' || (k === 'additionalProperties' && v === false)) {
+            continue;
+        }
+        if (k === 'required' && Array.isArray(v) && v.length === 0) {
+            continue;
+        }
+        if (k === 'description' && typeof v === 'string') {
+            out[k] = compactText(v, 100);
+        } else if (k === 'properties' && v && typeof v === 'object') {
+            out[k] = Object.fromEntries(
+                Object.entries(v).map(([pk, pv]) => [pk, compactSchema(pv)]),
+            );
+        } else if (k === 'items' && v && typeof v === 'object') {
+            out[k] = compactSchema(v);
+        } else {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+export function compactDiscoveredTools(tools, { isFiles = false } = {}) {
+    if (!Array.isArray(tools)) return tools;
+    const names = new Set(tools.map((t) => t?.name).filter(Boolean));
+    return tools
+        .filter((tool) => {
+            if (!tool?.name) return false;
+            // Drop deprecated/redundant filesystem aliases to save context tokens.
+            if (isFiles && tool.name === 'read_file' && names.has('read_text_file')) {
+                return false;
+            }
+            if (
+                isFiles &&
+                tool.name === 'list_directory_with_sizes' &&
+                names.has('list_directory')
+            ) {
+                return false;
+            }
+            return true;
+        })
+        .map((tool) => ({
+            name: tool.name,
+            ...(tool.description
+                ? { description: compactText(tool.description, 160) }
+                : {}),
+            ...(tool.inputSchema
+                ? { inputSchema: compactSchema(tool.inputSchema) }
+                : {}),
+        }));
+}
 
 function localHost(hostname) {
     let host = hostname.toLowerCase();
@@ -70,11 +154,46 @@ export function validateServers(servers) {
                 )
             )
                 throw new Error('Choose folders on this computer');
+            const access = server.access === undefined ? 'rw' : server.access;
+            if (!['ro', 'rw'].includes(access))
+                throw new Error('Folder access must be read-only or read-write');
             return {
                 id: server.id,
                 name: server.name.slice(0, 100),
                 type: 'files',
                 folders: server.folders,
+                access,
+            };
+        }
+        if (server.type === 'computer') {
+            return {
+                id: server.id,
+                name: server.name.slice(0, 100),
+                type: 'computer',
+            };
+        }
+        if (server.type === 'shell') {
+            const permissionMode =
+                server.permissionMode === undefined
+                    ? 'always_ask'
+                    : server.permissionMode;
+            if (!SHELL_PERMISSION_MODES.includes(permissionMode))
+                throw new Error(
+                    'Shell permission mode must be always_ask, auto_approve, or always_allow',
+                );
+            if (
+                server.workingDirectory !== undefined &&
+                server.workingDirectory !== '' &&
+                (typeof server.workingDirectory !== 'string' ||
+                    !path.isAbsolute(server.workingDirectory))
+            )
+                throw new Error('Working directory must be an absolute path');
+            return {
+                id: server.id,
+                name: server.name.slice(0, 100),
+                type: 'shell',
+                permissionMode,
+                workingDirectory: server.workingDirectory || '',
             };
         }
         if (server.type === 'stdio') {
@@ -148,11 +267,35 @@ export function serviceOrigin(value, development = false) {
     return url.origin;
 }
 
-export function createLocalExecutor(input) {
-    const servers = new Map(validateServers(input).map((s) => [s.id, s]));
+export function createLocalExecutor(
+    input,
+    { confirmCommand, evaluateCommand, desktop } = {},
+) {
+    const validated = validateServers(input);
+    const servers = new Map(validated.map((s) => [s.id, s]));
+    const sharedFolders = validated
+        .filter((s) => s.type === 'files')
+        .flatMap((s) => s.folders);
+    const computer = desktop && createComputerSession(desktop);
     const clients = new Map();
+    const shellExecutors = new Map();
     const transports = new Set();
     let stopped = false;
+    function getShellExecutor(config) {
+        if (!shellExecutors.has(config.id)) {
+            shellExecutors.set(
+                config.id,
+                createLocalShellExecutor({
+                    permissionMode: config.permissionMode,
+                    workingDirectory: config.workingDirectory,
+                    sharedFolders,
+                    confirmCommand,
+                    evaluateCommand,
+                }),
+            );
+        }
+        return shellExecutors.get(config.id);
+    }
     async function connect(id) {
         const config = servers.get(id);
         if (!config || stopped) throw new Error('Local server is not enabled');
@@ -233,26 +376,85 @@ export function createLocalExecutor(input) {
         manifest: [...servers.values()].map((s) => ({
             id: s.id,
             name: s.name,
+            type: s.type,
         })),
-        async execute({ method, serverId, params, deadline }) {
+        async execute({ method, serverId, params, deadline, onApprovalPending }) {
             if (!['tools/list', 'tools/call'].includes(method))
                 throw new Error('Unsupported local method');
             const remaining = Math.min(120000, Number(deadline) - Date.now());
             if (!Number.isFinite(remaining) || remaining <= 0)
                 throw new Error('Local request expired');
+            const config = servers.get(serverId);
+            if (!config || stopped)
+                throw new Error('Local server is not enabled');
+            if (config.type === 'computer') {
+                if (!computer)
+                    throw new Error('Desktop control is unavailable.');
+                if (method === 'tools/list') return { tools: [computerTool] };
+                return computer.call(params, deadline);
+            }
+            if (config.type === 'shell') {
+                const shell = getShellExecutor(config);
+                if (method === 'tools/list') return shell.listTools();
+                if (typeof params?.name !== 'string')
+                    throw new Error('Tool name is required');
+                return shell.callTool(params, { deadline, onApprovalPending });
+            }
+            const isReadOnlyFiles =
+                config.type === 'files' && config.access === 'ro';
+            if (
+                isReadOnlyFiles &&
+                method === 'tools/call' &&
+                !READ_ONLY_FILE_TOOLS.has(params?.name)
+            ) {
+                throw new Error(
+                    'This folder is shared read-only. Switch it to Can edit in Concierge Companion to modify files.',
+                );
+            }
             const client = await connect(serverId);
             const timeout = Math.min(remaining, Number(deadline) - Date.now());
             if (timeout <= 0) throw new Error('Local request expired');
-            if (method === 'tools/list')
-                return client.listTools(params, { timeout });
+            if (method === 'tools/list') {
+                const listed = await client.listTools(params, { timeout });
+                if (Array.isArray(listed?.tools)) {
+                    const filtered = isReadOnlyFiles
+                        ? listed.tools.filter((tool) =>
+                              READ_ONLY_FILE_TOOLS.has(tool?.name),
+                          )
+                        : listed.tools;
+                    return {
+                        ...listed,
+                        tools: compactDiscoveredTools(filtered, {
+                            isFiles: config.type === 'files',
+                        }),
+                    };
+                }
+                return listed;
+            }
             if (typeof params?.name !== 'string')
                 throw new Error('Tool name is required');
             return client.callTool(params, undefined, { timeout });
         },
+        stopComputer: () => computer?.stop(),
+        clearSessionApprovals() {
+            for (const shell of shellExecutors.values())
+                shell.clearSessionApprovals();
+        },
+        sessionApprovalCount() {
+            let count = 0;
+            for (const shell of shellExecutors.values())
+                count += shell.sessionApprovalCount();
+            return count;
+        },
         async close() {
             stopped = true;
-            await Promise.allSettled([...transports].map((t) => t.close()));
+            computer?.stop();
+            await Promise.allSettled([
+                ...[...transports].map((t) => t.close()),
+                ...[...shellExecutors.values()].map((s) => s.close()),
+            ]);
             clients.clear();
+            shellExecutors.clear();
         },
     };
 }
@@ -263,8 +465,29 @@ export function startCompanion({
     token,
     servers,
     onStatus = () => {},
+    confirmCommand,
+    evaluateCommand,
+    desktop,
 }) {
-    const executor = createLocalExecutor(servers);
+    const defaultEvaluate = async (payload, signal) => {
+        const response = await fetch(new URL('/v1/shell/evaluate', relayUrl), {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+            },
+            signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+            body: JSON.stringify(payload),
+        });
+        if (!response.ok) return { decision: 'ask', fallback: true };
+        return response.json();
+    };
+    const executor = createLocalExecutor(servers, {
+        confirmCommand,
+        desktop,
+        evaluateCommand: evaluateCommand || defaultEvaluate,
+    });
     let stopped = false;
     let socket;
     let timer;
@@ -316,9 +539,26 @@ export function startCompanion({
             try {
                 if (active.size >= 8) throw new Error('Computer is busy');
                 active.add(message.id);
-                result = await executor.execute(message);
+                result = await executor.execute({
+                    ...message,
+                    onApprovalPending(info) {
+                        if (ws.readyState === WebSocket.OPEN) {
+                            ws.send(
+                                JSON.stringify({
+                                    type: 'progress',
+                                    id: message.id,
+                                    status: 'awaiting_approval',
+                                    userMessage: info.userMessage,
+                                    command: info.command,
+                                    cwd: info.cwd,
+                                    reason: info.reason,
+                                }),
+                            );
+                        }
+                    },
+                });
             } catch (e) {
-                error = e.message || 'Local tool failed';
+                error = (typeof e === 'string' ? e : e?.message) || 'Local tool failed';
             } finally {
                 active.delete(message.id);
             }
@@ -350,6 +590,7 @@ export function startCompanion({
         });
         ws.on('close', (code) => {
             clearTimeout(watchdog);
+            executor.stopComputer();
             if (code === 4000) {
                 stopped = true;
                 onStatus('paused');
@@ -371,7 +612,10 @@ export function startCompanion({
     }
     connect();
     return {
+        stopComputer: executor.stopComputer,
         isBusy: () => active.size > 0,
+        clearSessionApprovals: () => executor.clearSessionApprovals(),
+        sessionApprovalCount: () => executor.sessionApprovalCount(),
         async stop() {
             stopped = true;
             clearTimeout(timer);

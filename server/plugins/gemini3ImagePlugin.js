@@ -10,6 +10,7 @@ class Gemini3ImagePlugin extends Gemini25ImagePlugin {
         // Convert camelCase aspectRatio to snake_case aspect_ratio for API
         let aspectRatio = parameters?.aspectRatio || parameters?.aspect_ratio;
         let imageSize = parameters?.image_size;
+        const background = this.model.metadata?.mediaDefaults?.background && parameters?.background;
 
         // Also check pathway parameters
         if (!aspectRatio && cortexRequest?.pathway?.aspectRatio) {
@@ -21,8 +22,7 @@ class Gemini3ImagePlugin extends Gemini25ImagePlugin {
             imageSize = cortexRequest.pathway.image_size;
         }
 
-        // Set up image_config in generationConfig if either parameter is specified
-        if (aspectRatio || imageSize) {
+        if (aspectRatio || imageSize || background) {
             if (!baseParameters.generationConfig.image_config) {
                 baseParameters.generationConfig.image_config = {};
             }
@@ -31,6 +31,9 @@ class Gemini3ImagePlugin extends Gemini25ImagePlugin {
             }
             if (imageSize) {
                 baseParameters.generationConfig.image_config.image_size = imageSize;
+            }
+            if (background) {
+                baseParameters.generationConfig.image_config.background = background.toUpperCase();
             }
         }
 

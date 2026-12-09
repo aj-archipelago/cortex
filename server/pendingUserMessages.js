@@ -1,76 +1,30 @@
-// pendingUserMessages.js
-// Queue for user messages injected into running agent loops.
-// Uses Redis pub/sub for cross-instance delivery (same pattern as clientToolCallbacks.js).
-// The local in-memory queue is populated by the Redis subscriber; the agent loop drains it.
-
 import logger from '../lib/logger.js';
-import Redis from 'ioredis';
-import { config } from '../config.js';
+import { createHash } from 'node:crypto';
 import { requestState } from './requestState.js';
 import { publishRequestProgress } from '../lib/redisSubscription.js';
 
-// Local queue — only contains messages for requests running on THIS instance
-// Map<requestId, Array<{ message: string, timestamp: number }>>
 const pendingMessages = new Map();
 
-// Redis pub/sub for cross-instance routing
-const connectionString = config.get('storageConnectionString');
-const channel = 'pendingUserMessages';
-
-let subscriptionClient;
-let publisherClient;
-
-if (connectionString) {
-    logger.info(`Setting up Redis pub/sub for user message injection on channel: ${channel}`);
-
-    try {
-        subscriptionClient = new Redis(connectionString);
-        subscriptionClient.on('error', (error) => {
-            logger.error(`Redis subscriptionClient error (pendingUserMessages): ${error}`);
-        });
-
-        subscriptionClient.on('connect', () => {
-            subscriptionClient.subscribe(channel, (error) => {
-                if (error) {
-                    logger.error(`Error subscribing to Redis channel ${channel}: ${error}`);
-                } else {
-                    logger.info(`Subscribed to pending user messages channel: ${channel}`);
-                }
-            });
-        });
-
-        subscriptionClient.on('message', (ch, message) => {
-            if (ch === channel) {
-                try {
-                    const { requestId, userMessage } = JSON.parse(message);
-                    // Only queue locally if this instance owns the request
-                    if (requestState[requestId]) {
-                        queueLocalMessage(requestId, userMessage);
-                    }
-                } catch (error) {
-                    logger.error(`Error processing pending user message from Redis: ${error}`);
-                }
-            }
-        });
-    } catch (error) {
-        logger.error(`Redis connection error (pendingUserMessages): ${error}`);
-    }
-
-    try {
-        publisherClient = new Redis(connectionString);
-        publisherClient.on('error', (error) => {
-            logger.error(`Redis publisherClient error (pendingUserMessages): ${error}`);
-        });
-    } catch (error) {
-        logger.error(`Redis connection error (pendingUserMessages publisher): ${error}`);
-    }
+// Receipts live only as long as the owning request. Keep them across queue drains
+// so a lost reply can be retried without injecting the same instruction twice.
+export function acceptUserMessage(requestId, message, messageId) {
+    const owner = requestState[requestId];
+    if (!owner?.acceptsUserMessages || owner.canceled || !message) return false;
+    if (!messageId) return queueLocalMessage(requestId, message);
+    if (typeof messageId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(messageId)) return false;
+    const receipts = owner.followUpReceipts ||= new Map();
+    const digest = createHash('sha256').update(message).digest('hex');
+    if (receipts.has(messageId)) return receipts.get(messageId) === digest;
+    if (receipts.size >= 1024) return false;
+    receipts.set(messageId, digest);
+    return queueLocalMessage(requestId, message, messageId);
 }
 
 /**
  * Add a message to the local in-memory queue directly (bypasses Redis).
  * Exported for unit testing and for the Redis subscriber.
  */
-export function queueLocalMessage(requestId, message) {
+export function queueLocalMessage(requestId, message, messageId) {
     if (!requestId || !message) return false;
 
     if (!pendingMessages.has(requestId)) {
@@ -95,7 +49,7 @@ export function queueLocalMessage(requestId, message) {
         info: JSON.stringify({
             toolMessage: {
                 type: 'start',
-                callId: `inject-${timestamp}`,
+                callId: `inject-${messageId || timestamp}`,
                 icon: '💬',
                 userMessage: message,
                 presentation: 'inline_user',
@@ -104,33 +58,6 @@ export function queueLocalMessage(requestId, message) {
     });
 
     return true;
-}
-
-/**
- * Queue a user message for injection into a running request's agent loop.
- * Publishes to Redis so all instances receive it; the instance owning the
- * requestId will queue it locally.
- * @param {string} requestId
- * @param {string} message
- * @returns {Promise<boolean>}
- */
-export async function queueUserMessage(requestId, message) {
-    if (!requestId || !message) return false;
-
-    if (publisherClient) {
-        try {
-            await publisherClient.publish(channel, JSON.stringify({ requestId, userMessage: message }));
-            logger.info(`Published user message to Redis for request ${requestId}`);
-            return true;
-        } catch (error) {
-            logger.error(`Error publishing user message to Redis: ${error}`);
-            // Fall back to local queue (works if request is on this instance)
-            return queueLocalMessage(requestId, message);
-        }
-    } else {
-        // No Redis — queue locally (single-instance mode)
-        return queueLocalMessage(requestId, message);
-    }
 }
 
 /**
@@ -168,4 +95,5 @@ export function hasPendingMessages(requestId) {
  */
 export function clearPendingMessages(requestId) {
     pendingMessages.delete(requestId);
+    if (requestState[requestId]) requestState[requestId].acceptsUserMessages = false;
 }

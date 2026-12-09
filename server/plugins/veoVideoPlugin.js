@@ -56,6 +56,12 @@ class VeoVideoPlugin extends ModelPlugin {
       ? combinedParameters.referenceImages.slice(0, 3)
       : [];
 
+    if (video && (image || lastFrame || referenceImages.length > 0)) {
+      throw Object.assign(new Error('Veo video extension cannot include images, start/end frames, or reference images. Use only the input video, or remove the video to generate from images.'), {
+        code: 'VEO_INCOMPATIBLE_INPUTS', status: 400,
+      });
+    }
+
     if (model === 'veo-3.1-lite-generate' && referenceImages.length > 0) {
       image = image || getReferenceImageMedia(referenceImages[0]);
       referenceImages = [];

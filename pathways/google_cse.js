@@ -4,7 +4,7 @@
 export default {
     inputParameters: {
         searchRefresh: false,
-        searchMaxAgeSeconds: 300,
+        searchMaxAgeSeconds: { type: 'integer', minimum: 0 }, // Omitted: inherit cache policy.
         text: '',
         q: '',
         num: 10,

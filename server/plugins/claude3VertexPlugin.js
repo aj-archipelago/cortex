@@ -1,3 +1,4 @@
+import { cacheClaudeAgentPrompt } from '../../lib/agentPromptCache.js';
 import OpenAIVisionPlugin from "./openAiVisionPlugin.js";
 import logger from "../../lib/logger.js";
 import { requestState } from "../requestState.js";
@@ -664,6 +665,7 @@ class Claude3VertexPlugin extends OpenAIVisionPlugin {
       prompt,
     );
 
+    const sourceMessages = requestParameters.messages;
     const { system, modifiedMessages } =
       await this.convertMessagesToClaudeVertex(requestParameters.messages);
     requestParameters.system = system;
@@ -805,7 +807,9 @@ class Claude3VertexPlugin extends OpenAIVisionPlugin {
 
     requestParameters.max_tokens = this.getModelMaxReturnTokens();
     requestParameters.anthropic_version = "vertex-2023-10-16";
-    return requestParameters;
+    return this.pathwayName === 'sys_entity_agent' && parameters.contextCache !== false
+      ? cacheClaudeAgentPrompt(requestParameters, sourceMessages)
+      : requestParameters;
   }
 
   // Override the logging function to display the messages and responses

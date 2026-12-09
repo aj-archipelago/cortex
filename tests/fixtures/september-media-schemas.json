@@ -408,7 +408,8 @@
           "description": "An enumeration.",
           "enum": [
             "quality",
-            "speed"
+            "speed",
+            "cost"
           ],
           "type": "string",
           "title": "mode"
@@ -449,7 +450,10 @@
           "description": "An enumeration.",
           "enum": [
             "480p",
-            "768p"
+            "768p",
+            "1080p",
+            "2k",
+            "4k"
           ],
           "type": "string",
           "title": "resolution"

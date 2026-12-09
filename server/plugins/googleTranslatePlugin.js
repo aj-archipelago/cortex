@@ -63,12 +63,6 @@ class GoogleTranslatePlugin extends ModelPlugin {
         return `projects/${this.projectId}/locations/${this.location}/models/${modelName}`;
     }
 
-    getVertexHost() {
-        return this.location === 'global'
-            ? 'aiplatform.googleapis.com'
-            : `${this.location}-aiplatform.googleapis.com`;
-    }
-
     validateTranslateRequest(text, parameters) {
         if (!text || typeof text !== 'string' || text.trim().length === 0) {
             throw new Error('Google Translate requires non-empty text.');
@@ -135,37 +129,13 @@ class GoogleTranslatePlugin extends ModelPlugin {
             cortexRequest.headers = {
                 'Content-Type': 'application/json'
             };
-        } else if (this.isTranslateLlm) {
-            const instance = {
-                contents: requestParameters.data.q,
-                target_language_code: requestParameters.data.target,
-                mimeType: requestParameters.data.mimeType,
-                model: requestParameters.data.model,
-            };
-            if (requestParameters.data.source) {
-                instance.source_language_code = requestParameters.data.source;
-            }
-
-            cortexRequest.method = 'POST';
-            cortexRequest.headers = {
-                'Content-Type': 'application/json'
-            };
-            cortexRequest.auth = cortexRequest.auth || {};
-            cortexRequest.auth.Authorization = `Bearer ${await this.getAccessToken()}`;
-
-            cortexRequest.url = `https://${this.getVertexHost()}/v1/projects/${this.projectId}/locations/${this.location}/publishers/google/models/cloud-translate-text:predict`;
-            cortexRequest.data = {
-                instances: [instance]
-            };
-            logger.info(
-                `[Google TranslateLLM] endpoint=cloud-translate-text:predict host=${this.getVertexHost()} location=${this.location} target=${instance.target_language_code} source=${instance.source_language_code || 'auto'} mimeType=${instance.mimeType} model=${this.translationModel}`,
-            );
         } else {
             const data = {
                 contents: requestParameters.data.q,
                 targetLanguageCode: requestParameters.data.target,
                 mimeType: requestParameters.data.mimeType,
             };
+            if (this.isTranslateLlm) data.model = requestParameters.data.model;
             if (requestParameters.data.source) {
                 data.sourceLanguageCode = requestParameters.data.source;
             }

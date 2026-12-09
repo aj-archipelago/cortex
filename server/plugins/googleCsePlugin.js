@@ -1,10 +1,22 @@
 import ModelPlugin from './modelPlugin.js';
 import logger from '../../lib/logger.js';
 import { config } from '../../config.js';
+import { getGoogleQuotaCircuit } from '../../lib/googleSearchFailoverRuntime.js';
+import { searchWithQuotaFailover } from '../../lib/googleSearchQuota.js';
+import { requestState } from '../requestState.js';
+import { admitSearch, withSearchAdmission } from '../../lib/searchPolicyRuntime.js';
 
 class GoogleCsePlugin extends ModelPlugin {
     constructor(pathway, model) {
         super(pathway, model);
+    }
+
+    getQuotaCircuit() { return getGoogleQuotaCircuit(); }
+    admitSearch(request) { return admitSearch(request); }
+
+    async callFoundry(args, resolver) {
+        const { callPathway } = await import('../../lib/pathwayTools.js');
+        return callPathway('bing_afagent_search_results', args, resolver);
     }
 
     getRequestParameters(text, parameters = {}, prompt) {
@@ -74,6 +86,12 @@ class GoogleCsePlugin extends ModelPlugin {
     }
 
     async execute(text, parameters, prompt, cortexRequest) {
+        const env = config.getEnv();
+        if (!cortexRequest.bypassLimiter && (!env.GOOGLE_CSE_KEY || !(parameters.cx || env.GOOGLE_CSE_CX))) {
+            const admission = await this.admitSearch(cortexRequest);
+            return withSearchAdmission(admission, () => this.executeFoundryFallback(text, parameters, cortexRequest,
+                { reason: 'cse_unconfigured', retryAt: admission.retryAt }));
+        }
         const requestParameters = this.getRequestParameters(text, parameters, prompt);
 
         cortexRequest.data = requestParameters.data;
@@ -83,7 +101,93 @@ class GoogleCsePlugin extends ModelPlugin {
             maxAgeMs: parameters?.searchMaxAgeSeconds === undefined ? undefined : Number(parameters.searchMaxAgeSeconds) * 1000 };
         // URL already points to https://www.googleapis.com/customsearch/v1
 
-        return this.executeRequest(cortexRequest);
+        // Provider health checks must report Google's own state.
+        if (cortexRequest.bypassLimiter) return this.executeRequest(cortexRequest);
+
+        const admission = await this.admitSearch(cortexRequest);
+        if (admission.provider === 'foundry') {
+            return withSearchAdmission(admission, () => this.executeFoundryFallback(text, parameters, cortexRequest,
+                { reason: 'user_allowance', retryAt: admission.retryAt }));
+        }
+        cortexRequest.searchCache = { provider: 'google_cse', refresh: parameters?.searchRefresh === true,
+            maxAgeMs: Number.isFinite(parameters?.searchMaxAgeSeconds) ? parameters.searchMaxAgeSeconds * 1000 : undefined };
+        const rootRequestId = cortexRequest.pathwayResolver?.rootRequestId || cortexRequest.requestId;
+        return searchWithQuotaFailover({
+            circuit: this.getQuotaCircuit(),
+            checkCancelled: () => {
+                if (requestState[rootRequestId]?.canceled || requestState[cortexRequest.requestId]?.canceled) {
+                    throw Object.assign(new Error('Request cancelled'), { name: 'AbortError' });
+                }
+            },
+            google: permit => {
+                cortexRequest.quotaRecoveryProbe = permit.probe;
+                // Recovery must be demonstrated by Google, not a cached result.
+                if (permit.probe) cortexRequest.searchCache = undefined;
+                cortexRequest.executionPolicy = { maxAttempts: permit.probe ? 1 : 2, timeoutMs: 15_000,
+                    retryStatuses: [408, 500, 502, 503, 504], allowDuplicateRequests: false };
+                return this.executeRequest(cortexRequest);
+            },
+            foundry: state => withSearchAdmission(admission,
+                () => this.executeFoundryFallback(text, parameters, cortexRequest, state)),
+            onRoute: route => logger.info(JSON.stringify({ event: 'search_provider_route',
+                requestId: cortexRequest.requestId, rootRequestId, ...route })),
+        });
+    }
+
+    async executeFoundryFallback(text, parameters, cortexRequest, state) {
+        const { normalizeBingAgentResults } = await import('../../pathways/system/entity/tools/sys_tool_bing_search.js');
+        if (parameters.searchType || Number(parameters.start || 1) !== 1 || parameters.cx) {
+            throw new Error('CSE is unavailable for this request. Foundry fallback supports first-page web search; image search, pagination and custom search engines must wait for CSE recovery.');
+        }
+        const count = Number(parameters.num ?? 10);
+        if (!Number.isInteger(count) || count < 1 || count > 10) throw new Error('Search result count must be an integer between 1 and 10.');
+        const query = parameters.q || text;
+        const language = parameters.lr?.replace(/^lang_/, '') || parameters.hl || (/[\u0600-\u06ff]/.test(query) ? 'ar' : 'en');
+        const constraints = Object.fromEntries(['safe', 'dateRestrict', 'siteSearch', 'siteSearchFilter',
+            'gl', 'hl', 'lr', 'sort', 'exactTerms', 'excludeTerms', 'orTerms', 'fileType']
+            .filter(key => parameters[key]).map(key => [key, parameters[key]]));
+        const response = await this.callFoundry({
+            text: query, count, set_lang: language,
+            market: parameters.gl ? `${language}-${parameters.gl}` : '',
+            freshness: parameters.dateRestrict || '', searchConstraints: JSON.stringify(constraints),
+            searchRefresh: parameters.searchRefresh === true, searchMaxAgeSeconds: parameters.searchMaxAgeSeconds,
+            stream: false, async: false, useMemory: false,
+        }, cortexRequest.pathwayResolver);
+        if (response == null || response === '') {
+            const rootRequestId = cortexRequest.pathwayResolver?.rootRequestId || cortexRequest.requestId;
+            if (requestState[rootRequestId]?.canceled || requestState[cortexRequest.requestId]?.canceled) {
+                throw Object.assign(new Error('Request cancelled'), { name: 'AbortError' });
+            }
+            throw new Error('Foundry search did not return results');
+        }
+        let envelope;
+        try { envelope = JSON.parse(response); } catch { throw new Error('Foundry search returned an invalid response'); }
+        if (!envelope || typeof envelope !== 'object' || envelope.error || !envelope.value) throw new Error('Foundry search did not return results');
+        let results = normalizeBingAgentResults(envelope.value, query).filter(result => {
+            try { return ['http:', 'https:'].includes(new URL(result.url).protocol); } catch { return false; }
+        });
+        if (parameters.siteSearch) {
+            const site = parameters.siteSearch.replace(/^https?:\/\//, '').replace(/\/$/, '').toLowerCase();
+            results = results.filter(result => {
+                const url = new URL(result.url);
+                const matches = site.includes('/') ? `${url.hostname}${url.pathname}`.toLowerCase().startsWith(site)
+                    : url.hostname.toLowerCase() === site || url.hostname.toLowerCase().endsWith(`.${site}`);
+                return parameters.siteSearchFilter === 'e' ? !matches : matches;
+            });
+        }
+        if (!results.length) {
+            let emptyResults = false;
+            try { emptyResults = JSON.parse(envelope.value)?.results?.length === 0; } catch { /* malformed response */ }
+            if (!emptyResults && !parameters.siteSearch) throw new Error('Foundry search returned no usable source URLs; please try again later.');
+        }
+        const items = results.slice(0, count).map(result => ({
+            title: result.title, link: result.url, snippet: result.content,
+        }));
+        return JSON.stringify({ items, _searchProvider: 'foundry',
+            _searchFallback: { reason: state.reason, retryAt: new Date(state.retryAt).toISOString(),
+                ...(state.reason !== 'user_allowance' ? { googleRetryAt: new Date(state.retryAt).toISOString() } : {}),
+                constraintsMode: 'best_effort' }, citations: envelope.citations || [],
+            ...(envelope.searchCache ? { _searchCache: envelope.searchCache } : {}) });
     }
 
     parseResponse(data) {

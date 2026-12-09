@@ -589,23 +589,48 @@ function safeMetadataHeaders(metadata = {}) {
     return headers;
 }
 
-async function uploadBlock(archiveUrl, blockId, chunk) {
-    if (_blockUploadRunnerOverride) {
-        return _blockUploadRunnerOverride({ type: 'block', archiveUrl, blockId, chunk });
+function checkpointUploadUrl(value) {
+    const url = new URL(value);
+    // Checkpoint writes use Azure Blob SAS URLs. Restrict the hostname rather
+    // than resolving public IPs: deployed storage can use private endpoints.
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash
+        || !url.hostname.endsWith('.blob.core.windows.net')
+        || !/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(url.hostname)) {
+        throw new Error('Checkpoint uploads require an Azure Blob Storage HTTPS URL');
     }
-    const response = await fetch(appendSasQuery(archiveUrl, `comp=block&blockid=${encodeURIComponent(blockId)}`), {
+    // Build the authority and path from encoded components instead of passing
+    // the submitted URL to fetch. Preserve the SAS query bytes unchanged.
+    const account = encodeURIComponent(url.hostname.split('.')[0]);
+    const pathname = url.pathname.split('/').map(part => encodeURIComponent(decodeURIComponent(part))).join('/');
+    return new URL(`https://${account}.blob.core.windows.net${pathname}?${url.search.slice(1)}`);
+}
+
+async function checkpointFetch(url, options, signal, timeoutMs = 60_000) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(new Error('Checkpoint storage request timed out')), timeoutMs);
+    try {
+        return await fetch(checkpointUploadUrl(url), { ...options, redirect: 'error', signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal });
+    } finally { clearTimeout(timeout); }
+}
+
+async function uploadBlock(archiveUrl, blockId, chunk, signal, timeoutMs) {
+    if (_blockUploadRunnerOverride) {
+        return _blockUploadRunnerOverride({ type: 'block', archiveUrl, blockId, chunk, signal });
+    }
+    const response = await checkpointFetch(appendSasQuery(archiveUrl, `comp=block&blockid=${encodeURIComponent(blockId)}`), {
         method: 'PUT',
         headers: {
             'Content-Length': String(chunk.length),
         },
         body: chunk,
-    });
+    }, signal, timeoutMs);
     if (!response.ok) {
         throw new Error(`block upload failed: ${response.status} ${response.statusText}`);
     }
 }
 
-async function commitBlockList(archiveUrl, blockIds, metadata) {
+async function commitBlockList(archiveUrl, blockIds, metadata, signal, timeoutMs) {
+    signal?.throwIfAborted();
     const body = [
         '<?xml version="1.0" encoding="utf-8"?>',
         '<BlockList>',
@@ -613,9 +638,9 @@ async function commitBlockList(archiveUrl, blockIds, metadata) {
         '</BlockList>',
     ].join('');
     if (_blockUploadRunnerOverride) {
-        return _blockUploadRunnerOverride({ type: 'commit', archiveUrl, blockIds, body, metadata });
+        return _blockUploadRunnerOverride({ type: 'commit', archiveUrl, blockIds, body, metadata, signal });
     }
-    const response = await fetch(appendSasQuery(archiveUrl, 'comp=blocklist'), {
+    const response = await checkpointFetch(appendSasQuery(archiveUrl, 'comp=blocklist'), {
         method: 'PUT',
         headers: {
             'Content-Length': String(Buffer.byteLength(body)),
@@ -624,7 +649,7 @@ async function commitBlockList(archiveUrl, blockIds, metadata) {
             ...safeMetadataHeaders(metadata),
         },
         body,
-    });
+    }, signal, timeoutMs);
     if (!response.ok) {
         throw new Error(`block list commit failed: ${response.status} ${response.statusText}`);
     }
@@ -652,7 +677,8 @@ function createAzureBlockUploadWritable(archiveUrl, options = {}) {
             index += 1;
             blockIds.push(blockId);
             sizeBytes += chunk.length;
-            await uploadBlock(archiveUrl, blockId, chunk);
+            options.signal?.throwIfAborted();
+            await uploadBlock(archiveUrl, blockId, chunk, options.signal, options.blockTimeoutMs);
         }
     };
 
@@ -680,46 +706,46 @@ function createAzureBlockUploadWritable(archiveUrl, options = {}) {
     return writable;
 }
 
-export async function uploadStreamingBackupToUrl(archiveUrl, metadata = {}, encryption = {}) {
+export async function uploadStreamingBackupToUrl(archiveUrl, metadata = {}, encryption = {}, options = {}) {
     const started = Date.now();
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    // Finish before the Cortex caller's 900-second deadline. This covers tar,
+    // encryption, every block and the final commit, including stalled sockets.
+    const timeout = setTimeout(() => controller.abort(new Error('Checkpoint upload deadline exceeded')),
+        options.timeoutMs ?? Math.min(CHECKPOINT_TIMEOUT_MS, 840_000));
+    let tar, tarExit;
+    const killTar = () => {
+        if (!tar?.pid) return;
+        // This group belongs only to this backup, never to workspace jobs.
+        try { process.kill(-tar.pid, 'SIGKILL'); } catch (error) {
+            if (error.code !== 'ESRCH') tar.kill('SIGKILL');
+        }
+    };
     try {
-        if (!archiveUrl || typeof archiveUrl !== 'string') {
-            return { error: 'archiveUrl is required' };
-        }
-        if (!archiveUrl.startsWith('https://')) {
-            return { error: 'archiveUrl must be an HTTPS URL' };
-        }
-
+        if (!archiveUrl || typeof archiveUrl !== 'string') return { error: 'archiveUrl is required' };
+        checkpointUploadUrl(archiveUrl);
+        signal.throwIfAborted();
         const inventory = await collectCheckpointInventory(WORKSPACE_DIR);
         const parsed = parseCheckpointEncryption(encryption);
         const cipher = crypto.createCipheriv(parsed.algorithm, parsed.key, parsed.iv);
-        const uploader = createAzureBlockUploadWritable(archiveUrl);
+        const uploader = createAzureBlockUploadWritable(archiveUrl, { signal, blockTimeoutMs: options.blockTimeoutMs });
         const compression = resolveCheckpointCompression();
-        const tar = spawn('tar', buildCheckpointTarArgs('-', WORKSPACE_DIR, compression), {
-            stdio: ['ignore', 'pipe', 'pipe'],
+        tar = spawn('tar', buildCheckpointTarArgs('-', WORKSPACE_DIR, compression), {
+            stdio: ['ignore', 'pipe', 'pipe'], detached: true,
         });
-        const tarExit = waitForChildClose(tar);
+        tarExit = waitForChildClose(tar);
+        // Observe early spawn errors even before pipeline finishes.
+        tarExit.catch(() => {});
         let stderr = '';
         tar.stderr.setEncoding('utf8');
         tar.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-8192); });
-        const timeout = setTimeout(() => {
-            tar.kill('SIGTERM');
-        }, CHECKPOINT_TIMEOUT_MS);
-        if (timeout.unref) timeout.unref();
-
-        try {
-            await pipeline(tar.stdout, cipher, uploader);
-            const exitCode = await tarExit;
-            if (exitCode !== 0) {
-                return { error: `tar backup failed: ${stderr || `exit ${exitCode}`}` };
-            }
-        } catch (e) {
-            tar.kill('SIGTERM');
-            return { error: `Encrypted backup stream failed: ${e.message}` };
-        } finally {
-            clearTimeout(timeout);
-        }
-
+        signal.addEventListener('abort', killTar, { once: true });
+        signal.throwIfAborted();
+        await pipeline(tar.stdout, cipher, uploader, { signal });
+        const exitCode = await tarExit;
+        if (exitCode !== 0) return { error: `tar backup failed: ${stderr || `exit ${exitCode}`}` };
+        signal.throwIfAborted();
         const tag = cipher.getAuthTag();
         const after = await collectCheckpointInventory(WORKSPACE_DIR);
         if (inventory.fingerprint !== after.fingerprint) {
@@ -737,7 +763,7 @@ export async function uploadStreamingBackupToUrl(archiveUrl, metadata = {}, encr
             ...metadata,
             ...encryptionMetadata,
             checkpointInventory: encodeCheckpointInventory(inventory),
-        });
+        }, signal, options.blockTimeoutMs);
 
         return {
             message: 'Encrypted workspace backup uploaded',
@@ -756,7 +782,12 @@ export async function uploadStreamingBackupToUrl(archiveUrl, metadata = {}, encr
             },
         };
     } catch (e) {
-        return { error: `Encrypted upload to URL failed: ${e.message}` };
+        return { error: `Encrypted backup stream failed: ${signal.aborted ? signal.reason?.message || 'cancelled' : e.message}` };
+    } finally {
+        clearTimeout(timeout);
+        signal.removeEventListener('abort', killTar);
+        killTar();
+        await tarExit?.catch(() => {});
     }
 }
 
@@ -766,6 +797,8 @@ export const __testables = {
     buildCheckpointTmpPath,
     buildCurlUploadConfig,
     createAzureBlockUploadWritable,
+    checkpointFetch,
+    checkpointUploadUrl,
     detectCheckpointCompressionFromFile,
     parseCheckpointEncryption,
     resolveCheckpointCompression,

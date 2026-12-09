@@ -9,7 +9,7 @@ export default {
             ]
         })
     ],
-    model: 'gemini-flash-37-vision',
+    model: 'gemini-flash-38-vision',
     reasoningEffort: 'high',
     useInputChunking: false,
     geminiSafetySettings: [

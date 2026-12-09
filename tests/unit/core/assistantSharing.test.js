@@ -68,3 +68,23 @@ test('real entity persistence saves sharing and materials without resurrecting r
     t.deepEqual(persisted.assistantAccess, []);
     t.true(persisted.assistantMaterials);
 });
+
+test('creation supports private, public and named sharing without weakening owner-only changes or retry identity', async t => {
+    for (const settings of [
+        {},
+        { visibility: 'public' },
+        { visibility: 'private', access: [{ userId: 'b', role: 'editor' }] },
+    ]) {
+        const { store, records } = fixture();
+        const create = input => manageColleagues(store, { userId: 'a', action: 'create', settings: JSON.stringify({ name: 'Privacy', creationKey: 'privacy-reviewer', ...input }) }, async () => ({ entityId: author.id, entityConfig: author }));
+        const saved = await create(settings);
+        t.true(saved.isOwner);
+        t.is(saved.visibility, settings.visibility || 'private');
+        t.is(canAccessEntity(records.get(saved.id), 'b'), Boolean(settings.visibility === 'public' || settings.access?.length));
+        const retry = await create({ name: 'Changed name', visibility: 'public' });
+        t.is(retry.id, saved.id);
+        t.is(retry.name, 'Privacy');
+        t.is(retry.visibility, saved.visibility);
+        await t.throwsAsync(manageColleagues(store, { userId: 'b', action: 'update', entityId: saved.id, settings: JSON.stringify({ visibility: 'public' }) }));
+    }
+});

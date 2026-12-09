@@ -1,18 +1,23 @@
-// Pathway to update entity settings.
+import { requireExecutionIdentity } from '../../../lib/assistantExecution.js';
+// sys_entity_update.js
+// Pathway to update entity settings (secrets, reasoningEffort).
+// Secrets are encrypted server-side before storage.
 
 import { getEntityStore } from '../../../lib/MongoEntityStore.js';
-import { encrypt, decrypt } from '../../../lib/crypto.js';
+import { encryptSecret, decryptSecret, validateSecret } from '../../../lib/secretCrypto.js';
 import { syncSecretsToWorkspace } from './tools/shared/workspace_client.js';
 import logger from '../../../lib/logger.js';
 
-const VALID_REASONING_EFFORTS = ['none', 'low', 'medium', 'high'];
-const ENCRYPTION_KEY = process.env.REDIS_ENCRYPTION_KEY || null;
+import { config } from '../../../config.js';
+import { isCatalogReasoningEffort } from '../../../lib/reasoningEffort.js';
+const getEncryptionKey = () => config.get('redisEncryptionKey') || process.env.REDIS_ENCRYPTION_KEY || null;
 
 const decryptSecretsForWorkspace = (secrets, entityId) => {
+    const encryptionKey = getEncryptionKey();
     const decrypted = {};
 
-    for (const [key, value] of Object.entries(secrets || {})) {
-        const plain = decrypt(value, ENCRYPTION_KEY);
+    for (const [key, val] of Object.entries(secrets || {})) {
+        const plain = decryptSecret(val, encryptionKey);
         if (plain === null || plain === undefined) {
             logger.warn(`Skipping secret '${key}' for entity ${entityId}: decryption failed`);
             continue;
@@ -24,6 +29,7 @@ const decryptSecretsForWorkspace = (secrets, entityId) => {
 };
 
 export default {
+    requestLoggingDisabled: true,
     prompt: [],
     inputParameters: {
         entityId: '',
@@ -44,6 +50,7 @@ export default {
         }
 
         try {
+            const ownerId = requireExecutionIdentity(contextId);
             const entityStore = getEntityStore();
             const entity = await entityStore.getEntity(entityId, { fresh: true });
 
@@ -51,7 +58,8 @@ export default {
                 return JSON.stringify({ error: 'Entity not found' });
             }
 
-            if (!entity.assocUserIds || !entity.assocUserIds.includes(contextId)) {
+            // Verify caller owns this entity
+            if (!entity.assocUserIds || !entity.assocUserIds.includes(ownerId)) {
                 return JSON.stringify({ error: 'Not authorized to update this entity' });
             }
 
@@ -79,6 +87,8 @@ export default {
                     return JSON.stringify({ error: 'Invalid secrets JSON' });
                 }
 
+                if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return JSON.stringify({ error: 'Secrets must be an object' });
+                for (const [key, value] of Object.entries(incoming)) validateSecret(key, value);
                 const existing = entity.secrets || {};
                 const merged = { ...existing };
 
@@ -86,7 +96,8 @@ export default {
                     if (value === null) {
                         delete merged[key];
                     } else {
-                        const encrypted = encrypt(String(value), ENCRYPTION_KEY);
+                        // Encrypt and store
+                        const encrypted = encryptSecret(value, getEncryptionKey());
                         if (encrypted === null) {
                             return JSON.stringify({ error: `Failed to encrypt secret ${key}` });
                         }
@@ -99,11 +110,10 @@ export default {
                 nextWorkspaceSecrets = decryptSecretsForWorkspace(entity.secrets || {}, entityId);
             }
 
-            if (reasoningEffort) {
-                if (!VALID_REASONING_EFFORTS.includes(reasoningEffort)) {
-                    return JSON.stringify({
-                        error: `Invalid reasoningEffort: ${reasoningEffort}. Must be one of: ${VALID_REASONING_EFFORTS.join(', ')}`,
-                    });
+            // Handle reasoningEffort update
+            if (reasoningEffort !== undefined && reasoningEffort !== '') {
+                if (reasoningEffort !== null && !isCatalogReasoningEffort(reasoningEffort, config.get("models"), config.get("modelGroups") || {})) {
+                    return JSON.stringify({ error: `Invalid reasoningEffort: ${reasoningEffort}. Use a configured model level or compatible alias` });
                 }
                 entity.reasoningEffort = reasoningEffort;
                 result.reasoningEffort = reasoningEffort;

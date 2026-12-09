@@ -49,6 +49,17 @@ test('getCompiledPrompt - custom prompt function', (t) => {
   t.is(typeof tokenLength, 'number');
 });
 
+test('getCompiledPrompt rejects non-text template input before compiling or falling back', (t) => {
+  const { modelPlugin } = t.context;
+  for (const template of [{ type: 'Program', body: [] }, [], 42, true]) {
+    modelPlugin.getModelPrompt = () => ({ prompt: template });
+    t.throws(() => modelPlugin.getCompiledPrompt('hello', {}, template), {
+      instanceOf: TypeError,
+      message: 'Model prompt template must be a string',
+    });
+  }
+});
+
 test('getCompiledPrompt - model prompt messages', (t) => {
   const { modelPlugin } = t.context;
   const text = 'Translate the following text to French: "Hello, World!"';
@@ -145,4 +156,9 @@ test('messagesToChatML', (t) => {
 
     const result = modelPlugin.messagesToChatML(messages);
     t.is(typeof result, 'string', 'messagesToChatML should return a string');
+});
+
+test('request size units do not change at the old 5000 character boundary', t => {
+    const plugin = t.context.modelPlugin;
+    for (const size of [12, 5000, 5001, 10000]) t.deepEqual(plugin.getLength('x'.repeat(size)), { length: size, units: 'characters' });
 });

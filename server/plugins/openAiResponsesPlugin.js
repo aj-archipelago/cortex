@@ -1,9 +1,10 @@
+import { resolveReasoningEffort } from '../../lib/reasoningEffort.js';
 // openAiResponsesPlugin.js
 // Plugin for OpenAI's Responses API (agentic API format)
 // Extends GrokResponsesPlugin since both use the Responses API format
 // Key differences: tools format, instructions field, annotations handling
 
-import GrokResponsesPlugin from "./grokResponsesPlugin.js";
+import GrokResponsesPlugin, { safeJsonParse } from "./grokResponsesPlugin.js";
 import logger from "../../lib/logger.js";
 import CortexResponse from "../../lib/cortexResponse.js";
 import { requestState } from "../requestState.js";
@@ -850,7 +851,7 @@ class OpenAIResponsesPlugin extends GrokResponsesPlugin {
             requestProgress.error = errorMessage;
           } else {
             const finishReason =
-              isSuccessfulTerminal && this.toolCallsBuffer.length > 0
+              isSuccessfulTerminal && (this.hadToolCalls || this.toolCallsBuffer.length > 0)
                 ? this.getToolCallFinishReason()
                 : "stop";
             requestProgress.data = this.toChatCompletionsChunk({}, finishReason);
@@ -922,8 +923,12 @@ class OpenAIResponsesPlugin extends GrokResponsesPlugin {
 
     const mapReasoningEffort = (effort) => {
       if (!effort) return null;
-      const mappedEffort = this.model?.reasoningEffortMap?.[effort];
-      return normalizeReasoningEffort(mappedEffort || effort);
+      // Native REST bypasses this adapter. For agent calls, use declared model
+      // levels and aliases; leave undeclared legacy Responses models unchanged.
+      if (this.model?.metadata?.supportedReasoningEfforts || this.model?.reasoningEffortMap) {
+        return resolveReasoningEffort(this.model, effort);
+      }
+      return effort;
     };
 
     if (typeof requestParameters.reasoning === "string") {
@@ -1045,6 +1050,12 @@ class OpenAIResponsesPlugin extends GrokResponsesPlugin {
     if (requestParameters.response_format) {
       requestParameters.text = { format: requestParameters.response_format };
       delete requestParameters.response_format;
+    }
+
+    // GraphQL carries object tool selections in a String parameter. Decode
+    // them before translating Chat Completions' nested function selection.
+    if (typeof requestParameters.tool_choice === "string") {
+      requestParameters.tool_choice = safeJsonParse(requestParameters.tool_choice);
     }
 
     if (requestParameters.tool_choice) {

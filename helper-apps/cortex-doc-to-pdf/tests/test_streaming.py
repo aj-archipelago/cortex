@@ -9,7 +9,7 @@ import sys
 import time
 import requests
 from pathlib import Path
-import PyPDF2
+import pypdf
 
 # Test configuration
 SAMPLES_DIR = Path(__file__).parent.parent / "samples"
@@ -49,7 +49,7 @@ def verify_pdf(pdf_path):
     """Verify that a file is a valid PDF."""
     try:
         with open(pdf_path, 'rb') as f:
-            pdf_reader = PyPDF2.PdfReader(f)
+            pdf_reader = pypdf.PdfReader(f)
             return {
                 'valid': True,
                 'pages': len(pdf_reader.pages),

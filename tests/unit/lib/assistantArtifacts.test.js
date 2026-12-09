@@ -27,3 +27,12 @@ test('artifact delivery fails closed for changed bytes and cleans up after failu
     }), { message: /changed since review/ });
     await t.throwsAsync(access(local));
 });
+
+test('both a declared oversize file and a streaming limit identify the 32 MiB limit', async t => {
+    const message = 'Artifact exceeds the download size limit';
+    for (const download of [async () => ({ success: false, error: message }), async () => { throw new Error(message); }]) {
+        const error = await t.throwsAsync(readAssistantArtifact(store, args, download));
+        t.is(error.status, 413);
+        t.regex(error.message, /32 MiB/);
+    }
+});

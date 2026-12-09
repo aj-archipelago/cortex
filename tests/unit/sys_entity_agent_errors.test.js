@@ -1,3 +1,4 @@
+import {createHmac} from 'node:crypto';
 import test from 'ava';
 import sysEntityAgent, {
   applyNewMcpConfigToResolver,
@@ -9,7 +10,7 @@ import { config } from '../../config.js';
 import { getToolsForEntity } from '../../pathways/system/entity/tools/shared/sys_entity_tools.js';
 import { withTimeout } from '../../lib/pathwayTools.js';
 import { getEntityStore } from '../../lib/MongoEntityStore.js';
-import { closeMcpClients } from '../../lib/mcpClient.js';
+import { closeMcpClients, discoverMcpTools } from '../../lib/mcpClient.js';
 import { createMcpHttpServer } from '../helpers/mcpHttpServer.js';
 import CortexResponse from '../../lib/cortexResponse.js';
 import pubsub from '../../server/pubsub.js';
@@ -592,11 +593,17 @@ test.serial('executePathway falls back when sys_generator_error fails after null
     entityId: originals.entityId,
   };
 
-  const runAllPrompts = async () => null;
+  const { ModelExecutor } = await import('../../server/modelExecutor.js');
+  const executor = Object.create(ModelExecutor.prototype);
+  resolver.logError = message => resolver.errors.push(message);
+  executor.plugin = {execute: async () => null};
+  const runAllPrompts = () => executor.execute('', {}, {}, resolver);
   const result = await sysEntityAgent.executePathway({ args, runAllPrompts, resolver });
 
-  t.true(result.includes('I apologize, but I encountered an error while processing your request'));
-  t.true(result.includes('Model execution returned null'));
+  t.is(result, 'The model did not return an answer. Retry this message or choose another model.');
+  executor.plugin.execute = async () => { throw Object.assign(new Error('fixture provider rejection'), {providerStatus: 401}); };
+  const rejected = await sysEntityAgent.executePathway({ args, runAllPrompts, resolver });
+  t.regex(rejected, /provider rejected its credentials/);
 });
 
 test.serial('executePathway repairs a stale explicit entityId to the canonical personal entity', async (t) => {
@@ -1642,6 +1649,43 @@ test.serial('toolCallback returns cached result for duplicate tool calls and inj
   t.truthy(systemMessage, 'Should inject system message about duplicate tool calls');
 });
 
+test.serial('repeated paired desktop screenshots send fresh image parts to the model', async (t) => {
+  const originals = setupConfig();
+  t.teardown(() => restoreConfig(originals));
+  let captures = 0;
+  let bytes;
+  const clients = new Map([['computer_desktop', {
+    localCompanion: true, serverType: 'computer', connectTimestamp: Date.now(),
+    client: {
+      listTools: async () => ({ tools: [{ name: 'Computer', inputSchema: {
+        type: 'object', properties: { action: { type: 'string' } },
+      } }] }),
+      callTool: async () => {
+        bytes = Buffer.from([0xff, 0xd8, 0xff, ++captures]).toString('base64');
+        return { content: [{ type: 'text', text: JSON.stringify({ frame_id: String(captures) }) },
+          { type: 'image', mimeType: 'image/jpeg', data: bytes }] };
+      },
+    },
+  }]]);
+  const { entityTools, entityToolsOpenAiFormat } = await discoverMcpTools(clients);
+  const name = 'computer_desktop__computer';
+  const args = { chatHistory: [{ role: 'user', content: 'Observe the desktop' }],
+    entityTools, entityToolsOpenAiFormat, mcpClients: clients };
+  let observed;
+  const resolver = buildResolver({ args, promptAndParse: async (promptArgs) => {
+    observed = promptArgs.chatHistory;
+    return { tool_calls: [buildToolCall(name, { action: 'screenshot' })] };
+  } });
+  for (let i = 1; i <= 3; i++) {
+    await sysEntityAgent.toolCallback(args, {
+      tool_calls: [buildToolCall(name, { action: 'screenshot' }, 'screen-' + i)],
+    }, resolver);
+    t.is(captures, i);
+    const images = observed.flatMap(m => Array.isArray(m.content) ? m.content : []).filter(c => c.type === 'image_url');
+    t.is(images.at(-1)?.image_url?.url, 'data:image/jpeg;base64,' + bytes);
+  }
+});
+
 test('tool callback invoked should not trigger stream warning or completion', (t) => {
   // When a tool callback is invoked (e.g., Gemini returns tool calls),
   // the stream closes but this is expected - the tool will execute and
@@ -1801,3 +1845,197 @@ for (const content of ['Already announced.', [{ type: 'text', text: 'Already ann
     t.is(nextHistory.filter(m => JSON.stringify(m.content) === JSON.stringify(content)).length, 1);
   });
 }
+
+test.serial('toolCallback finishes from saved results when a previous round has an unreadable preview', async t => {
+  const originals = setupConfig();
+  t.teardown(() => restoreConfig(originals));
+  const url = 'https://fixture.example/preview.png';
+  let imagesGenerated = 0;
+  config.set('pathways.test_remote_preview', { rootResolver: async () => {
+    imagesGenerated++;
+    return { result: JSON.stringify({ imageUrls: [{ type: 'image_url', image_url: { url } }] }) };
+  } });
+  const tool = buildToolDefinition('Preview', 'test_remote_preview');
+  const args = { chatHistory: [], entityTools: { preview: tool }, entityToolsOpenAiFormat: [tool.definition] };
+  const resolver = buildResolver();
+  await sysEntityAgent.toolCallback(args, { tool_calls: [buildToolCall('Preview')] }, resolver);
+  const { entityTools, entityToolsOpenAiFormat } = getToolsForEntity(config.get('entityConfig')[originals.entityId]);
+  let attempts = 0;
+  resolver.promptAndParse = async next => {
+    if (++attempts === 1) throw new Error('Unable to download content from the provided URL');
+    t.is(next.tool_choice, 'none');
+    t.is(next.tools, undefined);
+    t.true(next.chatHistory.some(m => m.role === 'tool' && m.name === 'Preview'));
+    t.true(next.chatHistory.some(m => m.content?.some?.(p => p.text?.includes('could not inspect'))));
+    return 'partial answer';
+  };
+  const result = await sysEntityAgent.toolCallback({ ...args, entityTools, entityToolsOpenAiFormat },
+    { tool_calls: [buildToolCall('ErrorJson', {}, 'later')] }, resolver);
+  t.is(result, 'partial answer');
+  t.is(attempts, 2);
+  t.is(imagesGenerated, 1);
+});
+
+test.serial(
+    'published Task preflight exposes only the selected connector and run-local tools',
+    async (t) => {
+        const originals = setupConfig();
+        t.teardown(() => restoreConfig(originals));
+        const store = getEntityStore();
+        const old = store.findTaskPublication;
+        store.findTaskPublication = async () => ({
+            bridgeToken: 'internal-test-key',
+            assistantId: 'colleague-published',
+            ownerContextId: 'publisher',
+        });
+        t.teardown(() => {
+            store.findTaskPublication = old;
+        });
+        const id = 'colleague-published';
+        t.teardown(
+            stubEntityStore({
+                isConfigured: () => true,
+                getEntity: async () => ({
+                    id,
+                    kind: 'colleague',
+                    name: 'Reporter',
+                    identity: 'Make the requested weekly report.',
+                    assistantVisibility: 'public',
+                    colleagueOwnerId: 'author',
+                    assocUserIds: ['author'],
+                    tools: ['*'],
+                    customTools: {
+                        ownerprivate: buildToolDefinition(
+                            'OwnerPrivate',
+                            'private',
+                        ),
+                    },
+                    useMemory: true,
+                }),
+            }),
+        );
+        const fields = [
+            'endpoint',
+            'a'.repeat(64),
+            'run',
+            id,
+            'publisher',
+            Date.now() + 60000,
+        ];
+        const scope = JSON.stringify([
+            ...fields,
+            createHmac('sha256', 'internal-test-key')
+                .update(JSON.stringify(fields))
+                .digest('hex'),
+        ]);
+        const args = {
+            publishedTaskScope: scope,
+            entityId: id,
+            contextId: 'run',
+            chatHistory: [{ role: 'user', content: 'Report' }],
+            mcpConfig: JSON.stringify({
+                jira: {
+                    url: 'https://example.org/mcp',
+                    headers: { Authorization: 'Bearer transport-only' },
+                },
+            }),
+        };
+        let received;
+        const resolver = buildResolver();
+        const result = await sysEntityAgent.executePathway({
+            args,
+            resolver,
+            runAllPrompts: async (input) => {
+                received = input;
+                return 'report';
+            },
+        });
+        t.is(result, 'report');
+        t.false(received.useMemory);
+        t.false(received.memoryLearning);
+        t.deepEqual(received.fileAccessPlan, []);
+        t.deepEqual(Object.keys(received.entityTools).sort(), [
+            'inspecttoolresult',
+            'searchavailabletools',
+        ]);
+        t.deepEqual(Object.keys(received.localEntityToolsDeferred), []);
+        t.true(
+            JSON.stringify(received.chatHistory).includes(
+                'Make the requested weekly report.',
+            ),
+        );
+        t.false(
+            JSON.stringify(received.chatHistory).includes('transport-only'),
+        );
+        t.falsy(received.agentToolsToken);
+        t.falsy(received.mcpConfig);
+    },
+);
+
+test.serial('toolCallback wraps up interactive runs before the admission hard timeout', async (t) => {
+  const { requestState } = await import('../../server/requestState.js');
+  const originals = setupConfig();
+  const rootId = 'root-soft-wrapup-test';
+  requestState[rootId] = { admissionDeadline: Date.now() + 60_000 };
+  t.teardown(() => {
+    delete requestState[rootId];
+    restoreConfig(originals);
+  });
+
+  const entity = config.get('entityConfig')[originals.entityId];
+  const { entityTools, entityToolsOpenAiFormat } = getToolsForEntity(entity);
+  let capturedPromptArgs = null;
+  const resolver = buildResolver({
+    requestId: rootId,
+    rootRequestId: rootId,
+    pathway: { ...sysEntityAgent, timeout: 1200 },
+    promptAndParse: async (nextArgs) => {
+      capturedPromptArgs = nextArgs;
+      return 'synthesized-answer';
+    },
+  });
+
+  const args = {
+    chatHistory: [{ role: 'user', content: 'Analyze three long videos' }],
+    entityId: originals.entityId,
+    agentToolsToken: 'interactive-chat-token',
+    entityTools,
+    entityToolsOpenAiFormat,
+  };
+
+  const result = await sysEntityAgent.toolCallback(
+    args,
+    { tool_calls: [buildToolCall('ErrorJson', { userMessage: 'step 1' }, 'call-wrapup')] },
+    resolver,
+  );
+
+  t.is(result, 'synthesized-answer');
+  t.true(resolver.timeLimitWrapUp);
+  t.truthy(capturedPromptArgs);
+  t.is(capturedPromptArgs.tools, undefined);
+  t.is(capturedPromptArgs.tool_choice, 'none');
+  t.true(
+    capturedPromptArgs.chatHistory.some((m) =>
+      JSON.stringify(m).includes('approaching its maximum execution time limit'),
+    ),
+  );
+});
+
+test('AnalyzeVideo returns actionable recovery guidance on provider URL download deadline', async (t) => {
+  const analyzeFile = (await import('../../pathways/system/entity/tools/sys_tool_analyzefile.js')).default;
+  const resolver = {
+    errors: [new Error('Cannot fetch content from the provided URL. Status: URL_REJECTED-REJECTED_SCHEDULE_TIME_OVER_DEADLINE')],
+  };
+  const raw = await analyzeFile.executePathway({
+    args: {
+      files: ['https://example.invalid/huge.mov'],
+      fileAccessPlan: [{ kind: 'chat', userContextId: 'u1', chatId: 'c1' }],
+      detailedInstructions: 'Summarize video',
+    },
+    runAllPrompts: async () => null,
+    resolver,
+  });
+  const parsed = JSON.parse(raw);
+  t.regex(parsed.error, /REJECTED_SCHEDULE_TIME_OVER_DEADLINE/);
+  t.regex(parsed.recoveryMessage, /timed out while downloading/i);
+});

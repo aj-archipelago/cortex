@@ -26,13 +26,14 @@ export const geminiTranscriptionSafetySettings = [
 ];
 
 export default {
+    usesContextMemory: false,
     prompt:
     [
         new Prompt({ messages: [
             "{{messages}}",
         ]}),
     ],
-    model: 'gemini-flash-37-vision',
+    model: 'gemini-flash-38-vision',
     inputParameters: {
         file: ``,
         language: ``,

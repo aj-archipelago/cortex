@@ -9,7 +9,7 @@ import sys
 import time
 import subprocess
 from pathlib import Path
-import PyPDF2
+import pypdf
 from converter import DocumentConverter
 
 # Test configuration
@@ -42,7 +42,7 @@ def extract_text_from_pdf(pdf_path):
     """Extract text content from a PDF file."""
     try:
         with open(pdf_path, 'rb') as file:
-            pdf_reader = PyPDF2.PdfReader(file)
+            pdf_reader = pypdf.PdfReader(file)
             text = ""
             for page in pdf_reader.pages:
                 text += page.extract_text()
@@ -55,7 +55,7 @@ def get_pdf_info(pdf_path):
     """Get PDF metadata and page count."""
     try:
         with open(pdf_path, 'rb') as file:
-            pdf_reader = PyPDF2.PdfReader(file)
+            pdf_reader = pypdf.PdfReader(file)
             return {
                 'pages': len(pdf_reader.pages),
                 'metadata': pdf_reader.metadata,

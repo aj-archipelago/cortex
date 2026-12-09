@@ -89,6 +89,7 @@ test('colleagues keep distinct identities and share one validated workspace owne
     t.not(a.id, b.id);
     for (const colleague of [a, b]) {
         const entity = await store.getEntity(colleague.id);
+        t.is(entity.assistantOrigin, 'manual');
         t.is(entity.personalOwnerId, undefined);
         t.is(entity.workspace, undefined);
         t.deepEqual(entity.tools, ['*']);
@@ -220,4 +221,106 @@ test('recruitment retries use an owner-bound stable identity and preserve subseq
     t.is(retried.instructions, 'New instructions');
     const other = await manageColleagues(store, { ...args, userId: 'user-b' }, async () => ({ entityId: 'personal-b' }));
     t.not(other.id, a.id);
+});
+
+
+test('explicit ID directory reads skip provisioning and preserve owner filtering', async t => {
+    const { store, entities } = fixture();
+    entities.set('foreign', { id: 'foreign', personalOwnerId: 'user-b', assocUserIds: ['user-b'] });
+    const noProvision = async () => { throw new Error('Read must not provision'); };
+    const page = await manageColleagues(store, { userId: 'user-a', action: 'list', settings: JSON.stringify({ ids: ['personal', 'foreign'] }) }, noProvision);
+    t.deepEqual(page.colleagues.map(entity => entity.id), ['personal']);
+});
+
+test('independent tasks share a role slot across stores without editing the winner', async t => {
+    const { MongoEntityStore } = await import('../../../lib/MongoEntityStore.js');
+    const newStore = () => {
+        const store = new MongoEntityStore({ databaseName: 'task_role_race' });
+        store.connectionString = server.getUri();
+        return store;
+    };
+    const stores = [newStore(), newStore()];
+    const collection = await stores[0]._getCollection();
+    t.teardown(async () => Promise.all(stores.map(s => s._client?.close())));
+    const create = (key, name, owner = 'a', store = stores[0]) => manageColleagues(store, {
+        userId: owner, action: 'create', settings: JSON.stringify({ name, instructions: key, creationKey: 'specialist:' + key }),
+    }, async () => ({ entityId: 'personal-' + owner }));
+    // Hold both callers past the lookup before allowing either insert.
+    let arrived = 0, release;
+    const both = new Promise(resolve => { release = resolve; });
+    const resolveBoth = async () => {
+        if (++arrived === 2) release();
+        await both;
+        return { entityId: 'personal-a' };
+    };
+    const race = await Promise.allSettled(['Desk  Editor', 'ＤＥＳＫ Editor'].map((name, i) =>
+        manageColleagues(stores[i], { userId: 'a', action: 'create', settings: JSON.stringify({
+            name, instructions: 'draft-' + i, creationKey: 'specialist:race-' + i,
+        }) }, resolveBoth)));
+    const win = race.findIndex(r => r.status === 'fulfilled');
+    t.true(win >= 0);
+    const original = race[win].value;
+    t.regex(race[1 - win].reason.message, new RegExp(original.id));
+    t.is(await collection.countDocuments({colleagueOwnerId:'a'}), 1);
+    t.is(original.instructions, 'draft-' + win);
+    t.is((await collection.findOne({ id: original.id })).assistantOrigin, 'team');
+    const replay = await create('race-' + win, 'Desk Editor', 'a', stores[1]);
+    t.is(replay.id, original.id);
+    t.is(replay.instructions, original.instructions);
+    await stores[0].upsertEntity({ id: original.id, assistantOrigin: 'manual' });
+    t.is((await collection.findOne({ id: original.id })).assistantOrigin, 'team');
+    const requested = await manageColleagues(stores[0], {
+        userId: 'other', action: 'create', settings: JSON.stringify({ name: 'Requested', creationKey: 'specialist:requested', creationBasis: 'owner_request' }),
+    }, async () => ({ entityId: 'personal-other' }));
+    t.is((await collection.findOne({ id: requested.id })).assistantOrigin, 'requested');
+    const other = await create('independent', 'Desk Editor', 'other');
+    t.not(other.id, original.id);
+    await stores[0].upsertEntity({ id: original.id, name: 'Weekend editor' });
+    const next = await create('new-desk', 'Desk editor');
+    t.not(next.id, original.id);
+    t.is((await create('race-' + win, 'Desk Editor')).id, original.id);
+    for (const state of ['paused', 'archived']) {
+        await stores[0].upsertEntity({ id: next.id, colleagueStatus: state });
+        await t.throwsAsync(create('try-' + state, 'desk editor'), { message: /unavailable/ });
+        await t.throwsAsync(create('new-desk', 'Desk editor'), { message: /unavailable/ });
+    }
+    await stores[0].upsertEntity({ id:'legacy', kind:'colleague', colleagueOwnerId:'a', assocUserIds:['a'], name:'مدقق   النصوص', instructions:'owner-edited' });
+    await t.throwsAsync(create('new-ar', 'مدقق النصوص'), { message: /RecruitAssistant.*legacy/ });
+    t.is(await collection.countDocuments({colleagueOwnerId:'a'}), 3);
+    const changed = await Promise.allSettled(['New role A', 'New role B'].map((name,i) => create('same-key',name,'b',stores[i])));
+    t.true(changed.some(r => r.status === 'fulfilled'));
+    t.is(await collection.countDocuments({colleagueOwnerId:'b'}),1);
+});
+
+test('autoDelegate preference validates, persists per user, and is exposed on UpdateColleagueSettings', async t => {
+    const { store } = fixture();
+    const { colleagueAgentToolDefinitions } = await import('../../../lib/colleagueAgentTools.js');
+    const updateTool = colleagueAgentToolDefinitions.find(tool => tool.function?.name === 'UpdateColleagueSettings');
+    t.is(updateTool?.function?.parameters?.properties?.autoDelegate?.type, 'boolean');
+
+    const disabled = await manageColleagues(store, {
+        userId: 'user-a',
+        action: 'update',
+        entityId: 'personal',
+        settings: JSON.stringify({ autoDelegate: false }),
+    });
+    t.is(disabled.autoDelegate, false);
+
+    const enabled = await manageColleagues(store, {
+        userId: 'user-a',
+        action: 'update',
+        entityId: 'personal',
+        settings: JSON.stringify({ autoDelegate: true }),
+    });
+    t.is(enabled.autoDelegate, true);
+
+    await t.throwsAsync(
+        manageColleagues(store, {
+            userId: 'user-a',
+            action: 'update',
+            entityId: 'personal',
+            settings: JSON.stringify({ autoDelegate: 'never' }),
+        }),
+        { message: /Invalid delegation setting/ }
+    );
 });

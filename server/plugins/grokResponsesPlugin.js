@@ -322,6 +322,12 @@ class GrokResponsesPlugin extends OpenAIVisionPlugin {
       requestParameters.inline_citations = true;
     }
 
+    // Cap autonomous agentic tool-call rounds (e.g. x_search / web_search turns)
+    const maxTurns = Number(parameters.max_turns);
+    if (Number.isInteger(maxTurns) && maxTurns > 0) {
+      requestParameters.max_turns = maxTurns;
+    }
+
     return requestParameters;
   }
 
@@ -431,8 +437,23 @@ class GrokResponsesPlugin extends OpenAIVisionPlugin {
       metadata: {
         model: this.modelName,
         id: data.id,
+        ...(data.server_side_tool_usage
+          ? { server_side_tool_usage: data.server_side_tool_usage }
+          : {}),
       },
     });
+
+    if (data.usage || data.server_side_tool_usage) {
+      logger.info(
+        JSON.stringify({
+          event: "xai_responses_usage",
+          model: this.modelName,
+          responseId: data.id || null,
+          usage: data.usage || null,
+          server_side_tool_usage: data.server_side_tool_usage || null,
+        }),
+      );
+    }
 
     // Handle citations - can come from citations array or be parsed from inline citations
     let citations = [];

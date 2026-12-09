@@ -1,6 +1,6 @@
 {
   "name": "cortex-workspace",
-  "version": "1.0.15",
+  "version": "1.0.22",
   "description": "Lightweight workspace client for entity sandboxed Docker containers",
   "main": "server.js",
   "type": "module",
@@ -9,7 +9,8 @@
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
-    "express": "^4.21.0"
+    "express": "^4.21.0",
+    "express-rate-limit": "^8.7.1"
   },
   "devDependencies": {},
   "engines": {

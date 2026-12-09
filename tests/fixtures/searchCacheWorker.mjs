@@ -12,6 +12,7 @@ process.on('message', async ({ id, provider = 'google_cse', queries, url, enable
                 maxTokenLength: 200000, supportsStreaming: false, endpoints: [endpoint] };
             const pathway = { name: provider, timeout: 5, temperature: 0, prompt: '', enableDuplicateRequests: false };
             const plugin = new (provider === 'brave' ? BraveSearchPlugin : GoogleCsePlugin)(pathway, model);
+            plugin.admitSearch = async () => ({ provider: 'google_cse' });
             const request = { url, params: {}, headers: {}, data: [], model, pathway, selectedEndpoint: endpoint,
                 executionPolicy: { maxAttempts: 1, retryStatuses: [], allowDuplicateRequests: false },
                 requestId: `local-${process.pid}-${id}-${Math.random()}`, initRequest() {} };

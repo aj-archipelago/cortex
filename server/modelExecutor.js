@@ -48,6 +48,7 @@ import GoogleCsePlugin from './plugins/googleCsePlugin.js';
 import BraveSearchPlugin from './plugins/braveSearchPlugin.js';
 import GeminiMusicPlugin from './plugins/geminiMusicPlugin.js';
 import GeminiInteractionsPlugin from './plugins/geminiInteractionsPlugin.js';
+import AzureMsDecisionPlugin from './plugins/azureMsDecisionPlugin.js';
 import AzureMaiImagePlugin from './plugins/azureMaiImagePlugin.js';
 import GeminiTtsPlugin from './plugins/geminiTtsPlugin.js';
 
@@ -62,6 +63,9 @@ class ModelExecutor {
                 break;
             case 'OPENAI-DALLE2':
                 plugin = new OpenAIImagePlugin(pathway, model);
+                break;
+            case 'AZURE-MS-DECISION':
+                plugin = new AzureMsDecisionPlugin(pathway, model);
                 break;
             case 'AZURE-MAI-IMAGE':
                 plugin = new AzureMaiImagePlugin(pathway, model);
@@ -206,6 +210,7 @@ class ModelExecutor {
     }
 
     async execute(text, parameters, prompt, pathwayResolver) {
+        if (pathwayResolver) pathwayResolver.lastProviderStatus = null;
         const cortexRequest = new CortexRequest({ pathwayResolver });
         const span = latencyTrace.start('modelExecutor.execute', {
             requestId: pathwayResolver?.requestId,
@@ -228,6 +233,7 @@ class ModelExecutor {
         } catch (error) {
             logger.error(`Error executing model plugin for pathway ${pathwayResolver?.pathway?.name}: ${error.message}`);
             logger.debug(error.stack);
+            pathwayResolver.lastProviderStatus = error.providerStatus ?? error.status ?? error.response?.status;
             pathwayResolver.logError(error.message);
             latencyTrace.end(span, { error: error.message });
             return null;

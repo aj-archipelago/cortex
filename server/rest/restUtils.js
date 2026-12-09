@@ -1,3 +1,4 @@
+import { normalizeUsage } from '../../lib/normalizeUsage.js';
 import { weeklyCostLimits } from './weeklyCostMiddleware.js';
 // rest/restUtils.js
 // Shared utilities used by multiple REST route handlers
@@ -32,9 +33,12 @@ const safeUnsubscribe = async (subscription) => {
 };
 
 const fireStreamResolver = (requestId) => {
-    const { resolver, args } = requestState[requestId];
-    requestState[requestId].useRedis = false;
-    requestState[requestId].started = true;
+    const state = requestState[requestId];
+    // A disconnect or registration expiry can retire it before SSE setup ends.
+    if (!state || state.canceled || state.started) return;
+    const { resolver, args } = state;
+    state.useRedis = false;
+    state.started = true;
     resolver && resolver(args);
 };
 
@@ -97,91 +101,6 @@ const readErrorResponseData = async (responseData, maxBytes = 64 * 1024) => {
     }
 };
 
-const coerceTokenCount = (value) => {
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
-    if (typeof value === 'string' && value.trim() !== '') {
-        const parsed = Number(value);
-        if (Number.isFinite(parsed)) return parsed;
-    }
-    return null;
-};
-
-const getCachedInputTokens = (usageObj) => coerceTokenCount(
-    usageObj.cache_read_input_tokens ??
-    usageObj.cacheReadInputTokens ??
-    usageObj.cache_read_tokens ??
-    usageObj.cachedContentTokenCount ??
-    usageObj.cached_content_token_count ??
-    usageObj.input_tokens_details?.cached_tokens ??
-    usageObj.prompt_tokens_details?.cached_tokens
-);
-
-const getOpenAiCachedInputTokens = (usageObj) => coerceTokenCount(
-    usageObj.input_tokens_details?.cached_tokens ??
-    usageObj.prompt_tokens_details?.cached_tokens
-);
-
-const normalizeUsage = (usage) => {
-    if (!usage) return null;
-
-    const usageObj = Array.isArray(usage) ? usage[0] : usage;
-    if (!usageObj || typeof usageObj !== 'object') return null;
-
-    const inputTokens = coerceTokenCount(
-        usageObj.input_tokens ??
-        usageObj.prompt_tokens ??
-        usageObj.inputTokenCount ??
-        usageObj.inputTokens ??
-        usageObj.promptTokenCount ??
-        usageObj.prompt_token_count
-    );
-    const cacheReadInputTokens = getCachedInputTokens(usageObj);
-    const openAiCachedInputTokens = getOpenAiCachedInputTokens(usageObj);
-    const billableInputTokens = inputTokens != null && openAiCachedInputTokens != null
-        ? Math.max(0, inputTokens - openAiCachedInputTokens)
-        : inputTokens;
-    const outputTokens = coerceTokenCount(
-        usageObj.output_tokens ??
-        usageObj.completion_tokens ??
-        usageObj.outputTokenCount ??
-        usageObj.outputTokens ??
-        usageObj.candidatesTokenCount ??
-        usageObj.candidates_token_count
-    );
-    const explicitTotal = coerceTokenCount(
-        usageObj.total_tokens ?? usageObj.totalTokenCount ?? usageObj.total_token_count
-    );
-    const totalTokens = explicitTotal ?? (
-        inputTokens != null && outputTokens != null
-            ? inputTokens + outputTokens
-            : null
-    );
-
-    const normalized = {
-        input_tokens: billableInputTokens,
-        output_tokens: outputTokens,
-        total_tokens: totalTokens,
-        cache_creation_input_tokens: coerceTokenCount(
-            usageObj.cache_creation_input_tokens ?? usageObj.cacheCreationInputTokens ?? usageObj.cache_creation_tokens
-        ),
-        cache_read_input_tokens: cacheReadInputTokens
-    };
-
-    // Pass through server_tool_use if present (e.g., web_search_requests count)
-    if (usageObj.server_tool_use && typeof usageObj.server_tool_use === 'object') {
-        normalized.server_tool_use = usageObj.server_tool_use;
-    }
-
-    // Remove null/undefined keys
-    Object.keys(normalized).forEach((key) => {
-        if (normalized[key] == null) {
-            delete normalized[key];
-        }
-    });
-
-    return Object.keys(normalized).length > 0 ? normalized : null;
-};
-
 const logTokenUsage = ({ req, usage, model, route, requestId }) => {
     if (!req || !usage) return;
     if (req._cortexUsageLogged) return;
@@ -210,10 +129,10 @@ const logTokenUsage = ({ req, usage, model, route, requestId }) => {
         cache_creation_input_tokens: normalized.cache_creation_input_tokens ?? null,
         cache_read_input_tokens: normalized.cache_read_input_tokens ?? null,
         server_tool_use: normalized.server_tool_use ?? null,
-        model: model || req.body?.model || null,
+        model: model || req.cortexUsageModel || req.body?.model || null,
         route: route || req.path || null,
         request_id: requestId || null,
-        stream: Boolean(req.body?.stream)
+        stream: req.cortexUsageStreaming ?? Boolean(req.body?.stream)
     };
     // Start the durable debit immediately, rather than waiting for the buffered
     // analytics writer. In-flight requests may finish after the cap is reached.
@@ -277,6 +196,11 @@ const isLikelyRequestId = (value) => {
 };
 
 const extractPathwayErrorMessage = (pathwayResponse) => {
+    if (typeof pathwayResponse === 'string') {
+        return pathwayResponse.startsWith('[ERROR]')
+            ? pathwayResponse.replace(/^\[ERROR\]\s*/, '')
+            : '';
+    }
     if (!pathwayResponse || typeof pathwayResponse !== 'object') return '';
 
     const { errors } = pathwayResponse;
@@ -363,68 +287,6 @@ const generateResponseId = (prefix) => {
     return `${prefix}-${requestId}`;
 };
 
-/**
- * Set up passthrough streaming with proper cleanup handling.
- * Forwards SSE events from upstream to client and handles disconnection cleanup.
- *
- * @param {object} options
- * @param {object} options.req - Express request object
- * @param {object} options.res - Express response object
- * @param {object} options.incomingMessage - Axios response stream
- * @param {object} options.sseParser - eventsource-parser instance
- * @param {object} options.abortController - AbortController for the upstream request
- * @param {string} options.requestId - Request ID for logging
- * @param {string} options.logPrefix - Prefix for log messages (e.g., "Claude passthrough" or "Responses API")
- */
-const setupPassthroughStreaming = ({ req, res, incomingMessage, sseParser, abortController, requestId, logPrefix }) => {
-    let cleanedUp = false;
-    let streamEnded = false;
-
-    const cleanup = () => {
-        if (cleanedUp) return;
-        cleanedUp = true;
-        if (abortController && !abortController.signal.aborted) {
-            abortController.abort();
-        }
-        // Only destroy if stream hasn't ended naturally - destroying an ended stream
-        // emits a spurious 'error' event with "canceled"
-        if (incomingMessage?.destroy && !streamEnded) {
-            incomingMessage.destroy();
-        }
-    };
-
-    req.once('aborted', cleanup);
-    res.once('close', cleanup);
-
-    incomingMessage.on('data', (chunk) => {
-        sseParser.feed(chunk.toString());
-    });
-
-    incomingMessage.on('end', () => {
-        streamEnded = true;
-        if (!res.writableEnded) {
-            res.end();
-        }
-        cleanup();
-    });
-
-    incomingMessage.on('error', (err) => {
-        // Ignore "canceled" errors from cleanup - these are expected when we abort the stream
-        if (err.message === 'canceled' && cleanedUp) {
-            return;
-        }
-        logger.error(`[${requestId}] ${logPrefix} stream error: ${err.message}`);
-        if (!res.writableEnded) {
-            res.write(`event: error\n`);
-            res.write(`data: ${JSON.stringify({ type: "error", error: { message: err.message } })}\n\n`);
-            res.end();
-        }
-        cleanup();
-    });
-
-    return cleanup;
-};
-
 export {
     startSSEStream,
     safeUnsubscribe,
@@ -440,5 +302,4 @@ export {
     extractPathwayErrorMessage,
     parseToolCalls,
     generateResponseId,
-    setupPassthroughStreaming,
 };

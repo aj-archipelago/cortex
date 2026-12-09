@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { WeeklyCostLimits, WEEK_MS } from '../../../lib/WeeklyCostLimits.js';
+import { budgetDatabase } from '../../helpers/budgetDatabase.js';
 const binary = process.env.REDIS_SERVER_BINARY || 'redis-server';
 const available = spawnSync(binary, ['--version'], { stdio: 'ignore' }).status === 0;
 const integration = available ? test.serial : test.skip;
@@ -19,23 +20,8 @@ integration('real Redis: concurrent cold starts, atomic spend, snapshots, recove
     const probe = new Redis({ path: socket, retryStrategy: () => 20 });
     probe.on('error', () => {});
     const redisErrors = [];
-    const workers = []; const docs = new Map(); let mongoCalls = 0, now = new Date();
-    const db = { collection(name) {
-        if (!docs.has(name)) docs.set(name, new Map());
-        const table = docs.get(name);
-        return {
-            async findOne(filter) { mongoCalls++; return table.get(filter._id) || null; },
-            async updateOne(filter, update) { mongoCalls++; if (!table.has(filter._id)) table.set(filter._id, { _id: filter._id, ...update.$setOnInsert }); Object.assign(table.get(filter._id), update.$set); },
-            async bulkWrite(operations) {
-                mongoCalls++;
-                for (const { updateOne: op } of operations) {
-                    if (!table.has(op.filter._id)) table.set(op.filter._id, { _id: op.filter._id, ...op.update.$setOnInsert });
-                    const value = table.get(op.filter._id);
-                    for (const [key, amount] of Object.entries(op.update.$max)) value[key] = Math.max(value[key] || 0, amount);
-                }
-            },
-        };
-    } };
+    const workers = []; let mongoCalls = 0, now = new Date();
+    const { db, tables: docs } = budgetDatabase({ beforeRead: async () => { mongoCalls++; }, beforeWrite: async () => { mongoCalls++; } });
     try {
         if (probe.status !== 'ready') await new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Test Redis startup timed out')), 5000);
@@ -51,20 +37,25 @@ integration('real Redis: concurrent cold starts, atomic spend, snapshots, recove
         }));
         const key = '000000000001';
         const cold = await Promise.all(Array.from({ length: 10 }, (_, i) => workers[0].admit(String(i + 1).padStart(12, '0'))));
-        t.true(cold.every(b => !b.degraded));
+        t.true(cold.every(b => b.degraded && b.periodId === null));
+        await Promise.all(workers.map(worker => worker.sharedBudget(key)));
         const warm = await Promise.all(workers.map(worker => worker.admit(key)));
         t.true(warm.every(budget => !budget.degraded));
         const before = mongoCalls;
+        await Promise.all(workers.map(worker => worker.admit(key)));
+        t.is(mongoCalls, before);
         await Promise.all(workers.map(async worker => {
             for (let i = 0; i < 50; i++) await worker.record({ weeklyCostBudget: await worker.admit(key) }, { model: 'model', input_tokens: 100_000 });
         }));
-        t.is(mongoCalls, before);
+        t.is(docs.get('api_key_cost_debits').size, 1000);
         t.deepEqual(redisErrors, [], "Shared-counter checks must not silently use outage fallback");
+        await workers[0].sharedBudget(key);
         await t.throwsAsync(() => workers[0].admit(key), { code: 'weekly_cost_limit_exceeded' });
         await Promise.all(workers.map(worker => worker.flush()));
         const saved = [...docs.get('api_key_cost_periods').values()][0];
         t.is(saved.spentMicros, 500_000_000); t.is(saved.requests, 1000);
         await probe.flushdb(); // Only this test's private Redis instance.
+        await workers[1].sharedBudget(key);
         await t.throwsAsync(() => workers[1].admit(key), { code: 'weekly_cost_limit_exceeded' });
         now = new Date(+now + WEEK_MS);
         t.is((await workers[1].admit(key)).spentMicros, 0);

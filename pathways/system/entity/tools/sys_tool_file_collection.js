@@ -9,6 +9,7 @@ import {
     deleteFilesInFileAccessPlan,
     findFileInFileAccessPlanDirect,
     findFileInCollection,
+    getActualContentMimeType,
     getWorkspacePathForFile,
     listFileNamesForFileAccessPlan,
     listFilesForFileAccessPlan,
@@ -116,7 +117,9 @@ export function extractRelevantPassages(content, query, isHtml) {
 
 export default {
     prompt: [],
-    timeout: 30,
+    // Removal includes scoped lookups and storage batches that can take 120s.
+    // Its own 150s budget leaves time to return confirmed per-file outcomes.
+    timeout: 180,
     toolDefinition: [
         {
             type: "function",
@@ -124,7 +127,7 @@ export default {
             toolCost: 1,
             function: {
                 name: "FileCollection",
-                description: "Canonical tool for user cloud files and `/workspace/files` discovery. Use this before WorkspaceSSH whenever you need to find a user file by name; do not recursively scan `/workspace/files` or `/cloud-files` with shell commands.\nRecommended flow:\n- SEARCH: `operation: \"search\"` plus `query` to find filenames quickly. Results may include `workspacePath`; pass that path to WorkspaceSSH only when it is present.\n- READ: `operation: \"read\"` plus a returned `fileRef` to read a selected text file. For a large text or HTML file, also pass `query` to retrieve relevant passages in one call.\n- RESOLVE: `operation: \"resolve\"` plus `fileRef` for one selected file when you need full metadata or a URL.\n- LIST: `operation: \"list\"` for recent/top-level browsing, not broad searching.\n- REMOVE: `operation: \"remove\"` plus `fileIds` to delete files.\nIf `operation` is omitted, it is inferred from `fileRef`, `query`, or `fileIds` for backward compatibility.",
+                description: "Canonical tool for user cloud files and `/workspace/files` discovery. Use this before WorkspaceSSH whenever you need to find a user file by name; do not recursively scan `/workspace/files` or `/cloud-files` with shell commands.\nRecommended flow:\n- SEARCH: `operation: \"search\"` plus `query` to find filenames quickly. Results may include `workspacePath`; pass that path to WorkspaceSSH only when it is present.\n- READ: `operation: \"read\"` plus a returned `fileRef` to read a selected text file. For a large text or HTML file, also pass `query` to retrieve relevant passages in one call.\n- RESOLVE: `operation: \"resolve\"` plus a returned `fileRef` for one selected file when you need metadata or a download URL. Copy the successful result's `file.url` exactly, including its query string. Never construct a storage URL or change its identifiers. If resolution fails, retry or search again before offering a download.\n- LIST: `operation: \"list\"` for recent/top-level browsing, not broad searching.\n- REMOVE: `operation: \"remove\"` plus `fileIds` to delete files.\nIf `operation` is omitted, it is inferred from `fileRef`, `query`, or `fileIds` for backward compatibility.",
                 parameters: {
                     type: "object",
                     properties: {
@@ -136,6 +139,10 @@ export default {
                         fileRef: {
                             type: "string",
                             description: "READ/RESOLVE: A fileRef returned by LIST/SEARCH (legacy blob paths, workspace paths, URLs, names, and hashes remain supported for RESOLVE)."
+                        },
+                        waitForSync: {
+                            type: "boolean",
+                            description: "RESOLVE: Set true for a file just written in the workspace. Retry verified cloud lookup briefly while it syncs; a download URL is returned only after verification succeeds."
                         },
                         query: {
                             type: "string",
@@ -311,7 +318,7 @@ export default {
                 workspacePath,
                 blobPath,
                 fileRef: createContextFileRef(contextId, blobPath),
-                contentType: file.contentType || null,
+                contentType: getActualContentMimeType(file),
                 folderPath: file.folderPath || null,
                 size: file.size || null,
                 lastModified: file.lastModified || null
@@ -347,12 +354,26 @@ export default {
                     0,
                     Number.parseInt(args.offset, 10) || 0,
                 );
+                const transientErrors = [];
                 const found = await findFileInFileAccessPlanDirect(
                     args.fileRef,
                     fileAccessPlan,
-                    { allowDirectUrl: false },
+                    {
+                        allowDirectUrl: false,
+                        ensureBackup: false,
+                        includeMetadata: false,
+                        transientErrors,
+                    },
                 );
                 if (!found) {
+                    if (transientErrors.length > 0) {
+                        return JSON.stringify({
+                            success: false,
+                            operation: 'read',
+                            transientError: true,
+                            message: `Temporary storage lookup error (${transientErrors[transientErrors.length - 1]}). The file may still exist; retry READ shortly.`,
+                        });
+                    }
                     return JSON.stringify({ success: false, message: 'File not found.' });
                 }
                 const query = String(args.query || '').trim();
@@ -409,21 +430,34 @@ export default {
                     throw new Error("fileRef is required and must be a string");
                 }
 
-                const found = await findFileInFileAccessPlanDirect(fileRef, fileAccessPlan);
+                // Download links must come from the authorized lookup. Keep
+                // backup creation and legacy metadata scans off this path.
+                let found;
+                const delays = args.waitForSync === true ? [0, 500, 1000, 2000, 4000] : [0];
+                for (const delay of delays) {
+                    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+                    found = await findFileInFileAccessPlanDirect(fileRef, fileAccessPlan, {
+                        allowDirectUrl: false,
+                        ensureBackup: false,
+                        includeMetadata: false,
+                    });
+                    if (found) break;
+                }
 
                 resolver.tool = JSON.stringify({ toolUsed: "ResolveFile" });
 
                 if (!found) {
                     return JSON.stringify({
                         success: false,
-                        message: `No file found matching "${fileRef}". Use FileCollection search for fast filename discovery, then resolve the selected workspacePath or blobPath.`
+                        operation: 'resolve',
+                        message: 'Could not verify this file. Retry the same reference, or search for the file and resolve its returned fileRef. Do not construct or modify a download URL.'
                     });
                 }
 
                 return JSON.stringify({
                     success: true,
                     operation: 'resolve',
-                    message: `Resolved file: ${found.displayFilename || found.filename}`,
+                    message: `Resolved file: ${found.displayFilename || found.filename}. Use file.url exactly as returned for downloads.`,
                     file: formatFileResult(found)
                 });
 
@@ -468,14 +502,22 @@ export default {
                     files = nameResult.files;
                     results = filterMatches(files);
                 }
+                const fallbackErrors = [];
+                let ranFallback = false;
                 if (results.length === 0 && !nameResult.metadataIncluded) {
+                    ranFallback = true;
                     files.splice(
                         0,
                         files.length,
-                        ...await listFilesForFileAccessPlan(fileAccessPlan),
+                        ...await listFilesForFileAccessPlan(fileAccessPlan, { errors: fallbackErrors }),
                     );
                     results = filterMatches(files);
                 }
+
+                const listingErrors = ranFallback
+                    ? fallbackErrors
+                    : (nameResult.failedTargets || []);
+                const partialFailure = listingErrors.length > 0;
 
                 // Sort by relevance (filename matches first, then by date)
                 results.sort((a, b) => {
@@ -494,13 +536,38 @@ export default {
 
                 resolver.tool = JSON.stringify({ toolUsed: "SearchFileCollection" });
 
-                const message = results.length === 0
+                if (results.length === 0 && partialFailure) {
+                    const reason = listingErrors.map(entry => entry.error).filter(Boolean).join('; ')
+                        || 'Storage listing failed';
+                    return JSON.stringify({
+                        success: false,
+                        operation: 'search',
+                        partialFailure: true,
+                        count: 0,
+                        totalMatches: 0,
+                        totalFiles: files.length,
+                        truncated: nameResult.truncated === true,
+                        prefix: normalizedPrefix || null,
+                        type: normalizedType,
+                        extension: normalizedExtension || null,
+                        includeUrls: includeUrls === true,
+                        error: `File search failed due to a temporary storage listing error (${reason}).`,
+                        message: `File search could not complete because one or more storage scopes failed to list (${reason}). Results are incomplete — retry search or use READ/RESOLVE with an exact fileRef.`,
+                        files: [],
+                    });
+                }
+
+                let message = results.length === 0
                     ? `No files found matching "${query}". Count: 0.`
                     : `Found ${results.length} file(s) matching "${query}". Use the returned fileRef with FileCollection READ, or workspacePath with WorkspaceSSH, to read/process selected files; do not recursively scan /workspace/files. Use resolve only when URL/full metadata is needed.`;
+                if (partialFailure) {
+                    message += ' Note: one or more storage scopes failed to list; results may be incomplete.';
+                }
 
                 return JSON.stringify({
                     success: true,
                     operation: 'search',
+                    ...(partialFailure ? { partialFailure: true } : {}),
                     count: returnedResults.length,
                     totalMatches,
                     totalFiles: files.length,
@@ -530,13 +597,30 @@ export default {
 
                 const notFoundFiles = [];
                 const notWritableFiles = [];
+                const pendingFiles = [];
                 const filesToProcess = [];
                 const seenLocations = new Set();
-                for (const target of targetFiles) {
-                    if (target === '*') continue;
-                    const foundFile = await findFileInFileAccessPlanDirect(target, fileAccessPlan, {
-                        allowDirectUrl: false, includeMetadata: false, ensureBackup: false,
-                    });
+                const deadline = Date.now() + 150000;
+                const lookupResults = new Array(targetFiles.length);
+                let nextLookup = 0;
+                await Promise.all(Array.from({ length: Math.min(4, targetFiles.length) }, async () => {
+                    while (nextLookup < targetFiles.length) {
+                        const index = nextLookup++;
+                        const target = targetFiles[index];
+                        if (target === '*') continue;
+                        if (Date.now() >= deadline) {
+                            pendingFiles.push(target);
+                            continue;
+                        }
+                        lookupResults[index] = await findFileInFileAccessPlanDirect(target, fileAccessPlan, {
+                            allowDirectUrl: false, includeMetadata: false, ensureBackup: false,
+                            timeoutMs: Math.max(1, Math.min(2000, deadline - Date.now())),
+                        });
+                    }
+                }));
+                for (const [index, target] of targetFiles.entries()) {
+                    if (target === '*' || pendingFiles.includes(target)) continue;
+                    const foundFile = lookupResults[index];
                     if (!foundFile) { notFoundFiles.push(target); continue; }
                     if (foundFile._writeTarget !== true) {
                         notWritableFiles.push(foundFile.displayFilename || foundFile.filename || target);
@@ -564,7 +648,7 @@ export default {
 
                 const removedFiles = [];
                 const failedFiles = [];
-                const outcomes = await deleteFilesInFileAccessPlan(filesToProcess, fileAccessPlan);
+                const outcomes = await deleteFilesInFileAccessPlan(filesToProcess, fileAccessPlan, { deadline });
                 filesToProcess.forEach((file, index) => {
                     if (outcomes[index]) removedFiles.push(file);
                     else failedFiles.push(file.displayFilename || file.filename || file.blobPath);
@@ -577,10 +661,16 @@ export default {
                 if (notWritableFiles.length > 0) {
                     message += `. Skipped read-only files: ${notWritableFiles.join(', ')}`;
                 }
+                if (failedFiles.length > 0 || pendingFiles.length > 0) {
+                    message += '. Some deletions were not confirmed. Check those files before retrying; completed deletions are preserved.';
+                }
+                const success = failedFiles.length === 0 && notFoundFiles.length === 0
+                    && notWritableFiles.length === 0 && pendingFiles.length === 0;
 
                 resolver.tool = JSON.stringify({ toolUsed: "RemoveFileFromCollection" });
                 return JSON.stringify({
-                    success: failedFiles.length === 0,
+                    success,
+                    partial: removedCount > 0 && !success,
                     operation: 'remove',
                     removedCount,
                     message,
@@ -590,6 +680,9 @@ export default {
                         fileRef: createContextFileRef(f._contextId, f.blobPath || f.name),
                     })),
                     failedFiles: failedFiles.length ? failedFiles : undefined,
+                    retryFileRefs: filesToProcess.filter((_, index) => !outcomes[index])
+                        .map(file => createContextFileRef(file._contextId, file.blobPath || file.name)),
+                    pendingFiles: pendingFiles.length ? pendingFiles : undefined,
                     notFoundFiles: notFoundFiles.length > 0 ? notFoundFiles : undefined,
                     notWritableFiles: notWritableFiles.length > 0 ? notWritableFiles : undefined,
                 });
@@ -605,7 +698,15 @@ export default {
                     fresh: true,
                 });
                 // Old CFH versions remain readable during a rolling deployment.
-                const files = names.metadataIncluded ? names.files : await listFilesForFileAccessPlan(fileAccessPlan);
+                const fallbackErrors = [];
+                const ranFallback = !names.metadataIncluded;
+                const files = ranFallback
+                    ? await listFilesForFileAccessPlan(fileAccessPlan, { errors: fallbackErrors })
+                    : names.files;
+                const listingErrors = ranFallback
+                    ? fallbackErrors
+                    : (names.failedTargets || []);
+                const partialFailure = listingErrors.length > 0;
                 let results = [...files];
 
                 // Sort results
@@ -624,6 +725,22 @@ export default {
 
                 resolver.tool = JSON.stringify({ toolUsed: "ListFileCollection" });
 
+                if (results.length === 0 && partialFailure) {
+                    const reason = listingErrors.map(entry => entry.error).filter(Boolean).join('; ')
+                        || 'Storage listing failed';
+                    return JSON.stringify({
+                        success: false,
+                        operation: 'list',
+                        partialFailure: true,
+                        truncated: names.truncated === true,
+                        count: 0,
+                        totalFiles: 0,
+                        error: `File listing failed due to a temporary storage error (${reason}).`,
+                        message: `File listing could not complete because one or more storage scopes failed to list (${reason}). Retry shortly.`,
+                        files: [],
+                    });
+                }
+
                 let message;
                 if (results.length === 0) {
                     message = 'No files in storage.';
@@ -634,9 +751,11 @@ export default {
                 }
 
                 if (names.truncated) message += ' Catalog scan is incomplete; ordering and counts cover only the scanned files. Narrow prefix to browse the remaining folders.';
+                if (partialFailure) message += ' Note: one or more storage scopes failed to list; results may be incomplete.';
                 return JSON.stringify({
                     success: true,
                     operation: 'list',
+                    ...(partialFailure ? { partialFailure: true } : {}),
                     truncated: names.truncated === true,
                     count: results.length,
                     totalFiles: files.length,

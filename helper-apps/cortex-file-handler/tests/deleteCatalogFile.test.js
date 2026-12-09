@@ -139,9 +139,12 @@ test('original and conversion in one batch do not resurrect a removed pointer', 
 
 test('concurrent metadata change is reported as retryable without overwriting it', async t => {
   const f = await batchFixture(1);
+  const errors = [];
   f.args.commitRecord = async () => { throw new Error('changed'); };
+  f.args.onItemError = (blobPath, error) => errors.push({ blobPath, message: error.message });
   const results = await deleteCatalogFiles(f.args);
   t.false(results[0].deleted);
   t.is(results[0].status, 500);
   t.true(f.records.has('key-0'));
+  t.deepEqual(errors, [{ blobPath: 'global/0.txt', message: 'changed' }]);
 });

@@ -1,3 +1,4 @@
+import { resolveReasoningEffort } from '../../lib/reasoningEffort.js';
 // Kimi K2.x — OpenAI-compatible chat completions, but the Foundry/sglang
 // deployment differs from real OpenAI in three ways:
 //   1. Roles: only system | user | assistant | tool (no `developer`)
@@ -71,10 +72,9 @@ class KimiChatPlugin extends OpenAIVisionPlugin {
 
         const reasoningEffort = parameters.reasoningEffort || this.promptParameters.reasoningEffort;
         if (reasoningEffort) {
-            const effort = reasoningEffort.toLowerCase();
-            const effortMap = this.model.reasoningEffortMap;
-            if (effortMap && effortMap[effort]) {
-                requestParameters.reasoning_effort = effortMap[effort];
+            if (this.model.reasoningEffortMap || this.model.metadata?.supportedReasoningEfforts) {
+                const effort = resolveReasoningEffort(this.model, String(reasoningEffort).toLowerCase());
+                if (effort) requestParameters.reasoning_effort = effort;
             }
         }
 

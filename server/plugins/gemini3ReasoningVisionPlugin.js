@@ -1,3 +1,4 @@
+import { resolveReasoningEffort } from '../../lib/reasoningEffort.js';
 import Gemini3ImagePlugin from './gemini3ImagePlugin.js';
 import CortexResponse from '../../lib/cortexResponse.js';
 import logger from '../../lib/logger.js';
@@ -6,6 +7,16 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
 
     constructor(pathway, model) {
         super(pathway, model);
+    }
+
+    // Gemini 3 chat models support Vertex explicit context caching (including
+    // on the global endpoint). Gemini25ImagePlugin opts its image subclasses
+    // out; this plugin opts back in. The cached request is built in
+    // Gemini15ChatPlugin.execute after getRequestParameters, so the
+    // thinkingConfig set below is kept and nothing here re-adds
+    // systemInstruction or tools.
+    supportsExplicitContextCache() {
+        return this.model.disableExplicitContextCache !== true;
     }
 
     // Override to include thoughtSignature - required by Gemini 3 for function call history
@@ -31,14 +42,7 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
 
     // Override to capture thoughtSignature from Gemini 3 functionCall responses
     buildToolCallFromFunctionCall(part) {
-        const toolCall = {
-            id: part.functionCall.name + '_' + Date.now(),
-            type: "function",
-            function: {
-                name: part.functionCall.name,
-                arguments: JSON.stringify(part.functionCall.args || {})
-            }
-        };
+        const toolCall = super.buildToolCallFromFunctionCall(part);
         // Preserve thoughtSignature for function call history
         if (part.functionCall.thoughtSignature || part.thoughtSignature) {
             toolCall.thoughtSignature = part.functionCall.thoughtSignature || part.thoughtSignature;
@@ -48,95 +52,46 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
 
     // Override getRequestParameters to add Gemini 3 specific handling
     getRequestParameters(text, parameters, prompt, cortexRequest) {
-        // Get original messages from getCompiledPrompt before they're converted to Gemini format
-        const { modelPromptMessages } = this.getCompiledPrompt(text, parameters, prompt);
-        const messages = modelPromptMessages || [];
-
         const baseParameters = super.getRequestParameters(text, parameters, prompt, cortexRequest);
 
-        // Transform contents for Gemini 3 format:
-        // 1. Function responses: role 'function' -> 'user', response.content -> response.output
-        // 2. Add functionCall messages for assistant tool_calls (with thoughtSignature)
-        if (baseParameters.contents && Array.isArray(baseParameters.contents)) {
-            const newContents = [];
-
-            // Build a map of tool response indices to find where to insert functionCall messages
-            // The pattern is: assistant+tool_calls message followed by tool response messages
-            let lastFunctionResponseIndex = -1;
-
-            for (let i = 0; i < baseParameters.contents.length; i++) {
-                const content = baseParameters.contents[i];
-
-                // Check if we need to insert a functionCall message before this function response
-                if (content.role === 'function' && content.parts?.[0]?.functionResponse) {
-                    // Look for the preceding assistant message with tool_calls in the original messages
-                    // that corresponds to this function response
-                    const functionName = content.parts[0].functionResponse.name;
-
-                    // Find matching assistant message with this tool call
-                    for (const message of messages) {
-                        if (message.role === 'assistant' && message.tool_calls?.length > 0) {
-                            const hasMatchingToolCall = message.tool_calls.some(tc =>
-                                tc.function?.name === functionName ||
-                                tc.id?.startsWith(functionName + '_')
-                            );
-
-                            if (hasMatchingToolCall && lastFunctionResponseIndex < i) {
-                                // Build functionCall message with thoughtSignature
-                                const parts = [];
-                                if (message.content && typeof message.content === 'string' && message.content.trim()) {
-                                    parts.push({ text: message.content });
-                                }
-                                for (const toolCall of message.tool_calls) {
-                                    if (toolCall.function?.name) {
-                                        let args = {};
-                                        try {
-                                            args = typeof toolCall.function.arguments === 'string'
-                                                ? JSON.parse(toolCall.function.arguments)
-                                                : (toolCall.function.arguments || {});
-                                        } catch (e) { args = {}; }
-                                        parts.push(this.buildFunctionCallPart(toolCall, args));
-                                    }
-                                }
-                                if (parts.length > 0) {
-                                    newContents.push({ role: 'model', parts: parts });
-                                }
-                                lastFunctionResponseIndex = i;
-                                break;
+        // The vision adapter already emits assistant tool calls, including their
+        // signatures. Only normalize tool responses here; reinserting calls
+        // duplicates model turns and can replay an earlier call to the same tool.
+        if (Array.isArray(baseParameters.contents)) {
+            baseParameters.contents = baseParameters.contents.map(content => {
+                if (content.role !== 'function') return content;
+                return {
+                    ...content,
+                    role: 'user',
+                    parts: content.parts.map(part => {
+                        if (!part.functionResponse) return part;
+                        const fr = part.functionResponse;
+                        let response = fr.response;
+                        if (response?.content !== undefined) {
+                            try {
+                                const parsed = JSON.parse(response.content);
+                                response = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+                                    ? parsed : { result: parsed };
+                            } catch {
+                                response = { output: response.content };
                             }
                         }
-                    }
-
-                    // Transform function response: role 'function' -> 'user', content -> output
-                    const fr = content.parts[0].functionResponse;
-                    let responseData = fr.response;
-                    if (responseData?.content !== undefined) {
-                        const contentStr = responseData.content;
-                        try {
-                            const parsed = JSON.parse(contentStr);
-                            // Gemini 3 requires response to be a Struct (plain object), not an array, null, or primitive
-                            // Ref: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/Content
-                            responseData = (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
-                                ? { result: parsed } : parsed;
-                        } catch (e) {
-                            responseData = { output: contentStr };
-                        }
-                    }
-                    newContents.push({
-                        role: 'user',
-                        parts: [{
-                            functionResponse: {
-                                name: fr.name,
-                                response: responseData
-                            }
-                        }]
-                    });
+                        return { ...part, functionResponse: { ...fr, response } };
+                    }),
+                };
+            }).reduce((turns, content) => {
+                // Parallel calls require all matching results in one user turn.
+                // Keep ordinary user text and separate model turns intact.
+                const previous = turns.at(-1);
+                const isToolResult = turn => turn?.role === 'user' && turn.parts.length > 0
+                    && turn.parts.every(part => part.functionResponse);
+                if (isToolResult(content) && isToolResult(previous)) {
+                    previous.parts.push(...content.parts);
                 } else {
-                    newContents.push(content);
+                    turns.push(content);
                 }
-            }
-
-            baseParameters.contents = newContents;
+                return turns;
+            }, []);
         }
 
         // Add Gemini 3 thinking support
@@ -149,17 +104,11 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
         // reasoningEffortMap from config (same pattern as OpenAI reasoning plugins).
         // Flash map: none→minimal, low→low, medium→medium, high→high
         // Pro map:   none→low, low→low, medium→high, high→high (no minimal/medium support)
+        const effortModel = this.model.supportedThinkingLevels || this.model.reasoningEffortMap || this.model.metadata?.supportedReasoningEfforts
+            ? this.model : { supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'], reasoningEffortMap: { none: 'low' } };
         const reasoningEffort = parameters?.reasoningEffort ?? this.promptParameters?.reasoningEffort;
         if (reasoningEffort && thinkingLevel === undefined) {
-            const effort = typeof reasoningEffort === 'string' ? reasoningEffort.toLowerCase() : String(reasoningEffort).toLowerCase();
-            const effortMap = this.model.reasoningEffortMap;
-            if (effortMap && effortMap[effort]) {
-                thinkingLevel = effortMap[effort];
-            } else if (['minimal', 'low', 'medium', 'high'].includes(effort)) {
-                thinkingLevel = effort;
-            } else {
-                thinkingLevel = 'low';
-            }
+            thinkingLevel = resolveReasoningEffort(effortModel, String(reasoningEffort).toLowerCase()) || 'low';
         }
 
         // Also check pathway parameters
@@ -168,19 +117,9 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
         } else if (thinkingLevel === undefined && cortexRequest?.pathway?.thinking_level !== undefined) {
             thinkingLevel = cortexRequest.pathway.thinking_level;
         } else if (thinkingLevel === undefined && cortexRequest?.pathway?.reasoningEffort !== undefined) {
-            const pathwayEffort = typeof cortexRequest.pathway.reasoningEffort === 'string'
-                ? cortexRequest.pathway.reasoningEffort.toLowerCase()
-                : String(cortexRequest.pathway.reasoningEffort).toLowerCase();
-            const effortMap = this.model.reasoningEffortMap;
-            if (effortMap && effortMap[pathwayEffort]) {
-                thinkingLevel = effortMap[pathwayEffort];
-            } else if (['minimal', 'low', 'medium', 'high'].includes(pathwayEffort)) {
-                thinkingLevel = pathwayEffort;
-            } else {
-                thinkingLevel = 'low';
-            }
+            thinkingLevel = resolveReasoningEffort(effortModel, String(cortexRequest.pathway.reasoningEffort).toLowerCase()) || 'low';
         }
-
+        
         if (includeThoughts === false && cortexRequest?.pathway?.includeThoughts !== undefined) {
             includeThoughts = cortexRequest.pathway.includeThoughts;
         } else if (includeThoughts === false && cortexRequest?.pathway?.include_thoughts !== undefined) {
@@ -192,14 +131,15 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
             if (!baseParameters.generationConfig.thinkingConfig) {
                 baseParameters.generationConfig.thinkingConfig = {};
             }
-
+            
             // Set thinkingLevel — valid values depend on model (configured via reasoningEffortMap)
             if (thinkingLevel !== undefined) {
                 const level = typeof thinkingLevel === 'string' ? thinkingLevel.toLowerCase() : String(thinkingLevel).toLowerCase();
-                const validLevels = this.model.supportedThinkingLevels || ['minimal', 'low', 'medium', 'high'];
-                baseParameters.generationConfig.thinkingConfig.thinkingLevel = validLevels.includes(level) ? level : 'low';
+                const thinkingModel = this.model.supportedThinkingLevels || this.model.reasoningEffortMap || this.model.metadata?.supportedReasoningEfforts
+                    ? this.model : { supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] };
+                baseParameters.generationConfig.thinkingConfig.thinkingLevel = resolveReasoningEffort(thinkingModel, level) || 'low';
             }
-
+            
             // includeThoughts: true to get thought summaries
             if (includeThoughts !== undefined) {
                 baseParameters.generationConfig.thinkingConfig.includeThoughts = Boolean(includeThoughts);
@@ -213,7 +153,7 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
     parseResponse(data) {
         // First, let the parent handle the response
         const baseResponse = super.parseResponse(data);
-
+        
         // Check if we have thought summaries in the response
         if (data?.candidates?.[0]?.content?.parts) {
             const parts = data.candidates[0].content.parts;
@@ -256,18 +196,18 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
     // Override processStreamEvent to handle thought summaries in streaming
     processStreamEvent(event, requestProgress) {
         const baseProgress = super.processStreamEvent(event, requestProgress);
-
+        
         const eventData = JSON.parse(event.data);
-
+        
         // Initialize thought summaries array if needed
         if (!requestProgress.thoughts) {
             requestProgress.thoughts = [];
         }
-
+        
         // Handle thought summaries in streaming
         if (eventData.candidates?.[0]?.content?.parts) {
             const parts = eventData.candidates[0].content.parts;
-
+            
             for (const part of parts) {
                 if (part.thought && part.text) {
                     // This is a thought summary chunk
@@ -275,7 +215,7 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
                     if (!requestProgress.thoughts.includes(part.text)) {
                         requestProgress.thoughts.push(part.text);
                     }
-
+                    
                     // Optionally, you could emit thought chunks separately
                     // For now, we'll accumulate them and they'll be available in the final response
                 }
@@ -291,15 +231,15 @@ class Gemini3ReasoningVisionPlugin extends Gemini3ImagePlugin {
         if (responseData && typeof responseData === 'object' && responseData.constructor && responseData.constructor.name === 'CortexResponse') {
             const { length, units } = this.getLength(responseData.output_text || '');
             logger.info(`[response received containing ${length} ${units}]`);
-
+            
             if (responseData.thoughts && responseData.thoughts.length > 0) {
                 logger.info(`[response contains ${responseData.thoughts.length} thought summary(ies)]`);
             }
-
+            
             if (responseData.artifacts && responseData.artifacts.length > 0) {
                 logger.info(`[response contains ${responseData.artifacts.length} image artifact(s)]`);
             }
-
+            
             return;
         }
 

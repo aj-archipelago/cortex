@@ -608,7 +608,8 @@ async function CortexFileHandler(context, req) {
              (req.query?.operation === "delete") || (parsedBody?.operation === "delete")) {
     operation = "delete";
   } else if (uri) {
-    if (DOC_EXTENSIONS.some((ext) => uri.toLowerCase().endsWith(ext))) {
+    const uriPathWithoutQuery = uri.split("?")[0].toLowerCase();
+    if (DOC_EXTENSIONS.some((ext) => uriPathWithoutQuery.endsWith(ext))) {
       operation = "document_processing";
     } else {
       operation = "media_chunking";
@@ -757,6 +758,7 @@ async function CortexFileHandler(context, req) {
           containerOwnerId, storageService,
           scanRecords: () => scanFilesForDeletion(logicalContextId),
           commitRecord: (key, raw, replacement) => commitDeletedFileRecord(logicalContextId, key, raw, replacement),
+          onItemError: (failedBlobPath, error) => context.log(`File deletion failed for ${failedBlobPath}: ${error?.message || error}`),
         });
         context.res = batchPaths
           ? { status: 200, body: { results } }
@@ -2135,15 +2137,27 @@ async function CortexFileHandler(context, req) {
           return;
         } else {
           let text;
-          if (conversionService.needsConversion(downloadedFile)) {
-            text = await conversionService.convertFile(
-              downloadedFile,
-              uri,
-              true,
-            );
-          } else {
-            // For files that don't need conversion, read the file contents directly
-            text = await fs.promises.readFile(downloadedFile, "utf-8");
+          let convertedTempDir = null;
+          try {
+            if (conversionService.needsConversion(downloadedFile)) {
+              const conversion = await conversionService.convertFile(
+                downloadedFile,
+                uri,
+                false,
+              );
+              if (!conversion?.converted || !conversion.convertedPath) {
+                throw new Error("File conversion failed");
+              }
+              convertedTempDir = path.dirname(conversion.convertedPath);
+              text = await fs.promises.readFile(conversion.convertedPath, "utf-8");
+            } else {
+              // For files that don't need conversion, read the file contents directly
+              text = await fs.promises.readFile(downloadedFile, "utf-8");
+            }
+          } finally {
+            if (convertedTempDir && fs.existsSync(convertedTempDir)) {
+              fs.rmSync(convertedTempDir, { recursive: true, force: true });
+            }
           }
           result.push(...easyChunker(text));
         }
@@ -2231,9 +2245,10 @@ async function CortexFileHandler(context, req) {
       }
     }
   } catch (error) {
-    console.error("An error occurred:", error);
+    const invalidMedia = ["NO_AUDIO_TRACK", "INVALID_MEDIA_DURATION", "INVALID_MEDIA"].includes(error.code);
+    if (!invalidMedia) console.error("An error occurred:", error);
     context.res = {
-      status: 500,
+      status: invalidMedia ? 422 : 500,
       body: error.message || error,
     };
     return;

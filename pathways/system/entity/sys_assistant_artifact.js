@@ -6,6 +6,6 @@ export default {
     inputParameters: { userId: '', entityId: '', path: '', sha256: '' },
     executePathway: async ({ args }) => {
         try { return JSON.stringify(await readAssistantArtifact(getEntityStore(), args, workspaceDownloadToFile)); }
-        catch (error) { return JSON.stringify({ error: error.message }); }
+        catch (error) { return JSON.stringify({ error: error.message, status: error.status }); }
     },
 };

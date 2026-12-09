@@ -7,7 +7,9 @@ import { readFileSync } from "fs";
 
 import { publicIpv4 } from "public-ip";
 import { AZURE_STORAGE_CONTAINER_NAME } from "./blobHandler.js";
-import { sanitizeForLogging } from "./utils/logSecurity.js";
+import { protectConsole, sanitizeForLogging } from "./utils/logSecurity.js";
+
+protectConsole(console);
 
 // When running under tests we want all generated URLs to resolve to the
 // locally-running server, otherwise checks like HEAD requests inside the

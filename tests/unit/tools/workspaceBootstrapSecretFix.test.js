@@ -1,4 +1,5 @@
 import test from 'ava';
+import { createServer } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +21,8 @@ test.before(async () => {
         warmPoolModule = await import('../../../pathways/system/entity/tools/shared/warmPool.js');
         workspaceClientModule = await import('../../../pathways/system/entity/tools/shared/workspace_client.js');
         ({ default: ACIBackend } = await import('../../../pathways/system/entity/tools/shared/backends/ACIBackend.js'));
+        // Recovery probes must remain local to this suite unless a test supplies an address.
+        ACIBackend.prototype.getContainerUrl = async () => null;
     } finally {
         global.setTimeout = originalSetTimeout;
     }
@@ -34,6 +37,34 @@ test('workspaceRequest rejects blank entity ids before provisioning', async (t) 
     t.false(result.success);
     t.is(result.error, 'Workspace entityId is required');
     t.true(loggerStub.calls.some(call => call.message === 'Workspace request skipped: missing entityId'));
+});
+
+test.serial('WorkspaceSSH sends the command deadline to the workspace shell', async (t) => {
+    const restoreConfig = stubConfig({ storageConnectionString: '', workspaceImageVersion: '1.0.14' });
+    const restoreStore = stubEntityStore({
+        id: 'shell-timeout-test',
+        workspace: { status: 'running', url: 'http://workspace.test:3100', secret: 'test', imageVersion: '1.0.14' },
+    });
+    const originalFetch = global.fetch;
+    try {
+        const { default: ssh } = await import('../../../pathways/system/entity/tools/sys_tool_workspace_ssh.js');
+        for (const [seconds, expected] of [[undefined, 300000], [120, 120000], [900, 600000]]) {
+            let sent;
+            global.fetch = async (url, options) => {
+                t.is(String(url), 'http://workspace.test:3100/shell');
+                t.is(Boolean(options.dispatcher), expected + 5000 > 300000);
+                sent = JSON.parse(options.body);
+                return { ok: true, json: async () => ({ success: true, stdout: 'done' }) };
+            };
+            await ssh.executePathway({ args: { entityId: 'shell-timeout-test', command: 'pwd', timeoutSeconds: seconds }, resolver: {} });
+            t.deepEqual(sent, { command: 'pwd', timeout: expected });
+        }
+    } finally {
+        global.fetch = originalFetch;
+        restoreStore();
+        restoreConfig();
+        workspaceClientModule.__testables.resetActivityStateForTest();
+    }
 });
 
 const jobResultCases = [
@@ -320,6 +351,145 @@ function stubConfig(stubs) {
     };
 }
 
+test.serial('ACI refuses placeholder and loopback addresses but can use a valid FQDN', t => {
+    const backend = new ACIBackend();
+    for (const ip of ['0.0.0.0', '127.0.0.1', '::', '::1', '::ffff:0.0.0.0', '::ffff:127.0.0.1', 'invalid-ip']) {
+        t.is(backend._getContainerGroupUrl({ ipAddress: { ip } }), null);
+    }
+    t.is(backend._getContainerGroupUrl({ ipAddress: { ip: '0.0.0.0', fqdn: 'workspace.example.test' } }), 'http://workspace.example.test:3100');
+    t.is(backend._getContainerGroupUrl({ ipAddress: { ip: '172.21.21.39' } }), 'http://172.21.21.39:3100');
+});
+
+for (const startingUrl of ['http://0.0.0.0:3100', 'http://172.21.21.21:3100']) {
+    test.serial(`background-job check recovers ${startingUrl} and preserves current checkpoint state`, async t => {
+        const restoreConfig = stubConfig({ workspaceBackend: 'aci', storageConnectionString: '' });
+        const originalFetch = global.fetch;
+        const originalGetUrl = ACIBackend.prototype.getContainerUrl;
+        const entity = {
+            id: 'address-recovery',
+            workspace: {
+                containerId: 'workspace-address-recovery',
+                url: startingUrl,
+                secret: 'test-secret',
+                status: 'running',
+                checkpointBlobPath: 'old-checkpoint',
+            },
+        };
+        const store = stubMutableEntityStore(entity);
+        const fetches = [];
+        ACIBackend.prototype.getContainerUrl = async containerId => {
+            t.is(containerId, entity.workspace.containerId);
+            // A checkpoint or secret update can race with the ARM read.
+            store.setEntity({ ...entity, workspace: { ...entity.workspace, checkpointBlobPath: 'fresh-checkpoint', secret: 'fresh-secret' } });
+            return 'http://172.21.21.39:3100';
+        };
+        global.fetch = async (url, options) => {
+            fetches.push(String(url));
+            t.false(String(url).includes('0.0.0.0'));
+            if (String(url).startsWith('http://172.21.21.21:')) throw new TypeError('fetch failed');
+            t.is(String(url), 'http://172.21.21.39:3100/shell/jobs');
+            t.is(options.headers['x-workspace-secret'], 'fresh-secret');
+            return { ok: true, status: 200, json: async () => [{ status: 'running' }] };
+        };
+        t.teardown(() => {
+            global.fetch = originalFetch;
+            ACIBackend.prototype.getContainerUrl = originalGetUrl;
+            store.restore();
+            restoreConfig();
+        });
+        const result = await workspaceClientModule.__testables.getWorkspaceBackgroundJobsStatus(entity);
+        t.true(result.ok);
+        t.true(result.hasRunningJobs);
+        t.is(fetches.length, startingUrl.includes('0.0.0.0') ? 1 : 2);
+        t.is(store.getEntity().workspace.url, 'http://172.21.21.39:3100');
+        t.is(store.getEntity().workspace.checkpointBlobPath, 'fresh-checkpoint');
+    });
+}
+
+for (const scenario of ['placeholder', 'unchanged', 'replaced-runtime', 'retry-fails']) {
+    test.serial(`failed job probe remains conservative when address recovery returns ${scenario}`, async t => {
+        const restoreConfig = stubConfig({ workspaceBackend: 'aci', storageConnectionString: '' });
+        const originalFetch = global.fetch;
+        const originalGetUrl = ACIBackend.prototype.getContainerUrl;
+        const entity = { id: 'failed-address', workspace: {
+            containerId: 'original-container', url: 'http://172.21.21.21:3100',
+            secret: 'test-secret', status: 'running', checkpointBlobPath: 'saved-checkpoint',
+        } };
+        const store = stubMutableEntityStore(entity);
+        let attempts = 0;
+        ACIBackend.prototype.getContainerUrl = async () => {
+            if (scenario === 'replaced-runtime') store.setEntity({ ...entity, workspace: { ...entity.workspace, containerId: 'replacement', url: 'http://172.21.21.40:3100', checkpointBlobPath: 'replacement-checkpoint' } });
+            return scenario === 'placeholder' ? 'http://0.0.0.0:3100'
+                : scenario === 'unchanged' ? entity.workspace.url : 'http://172.21.21.39:3100';
+        };
+        global.fetch = async () => { attempts++; throw new TypeError('fetch failed'); };
+        t.teardown(() => {
+            global.fetch = originalFetch;
+            ACIBackend.prototype.getContainerUrl = originalGetUrl;
+            store.restore();
+            restoreConfig();
+        });
+        const result = await workspaceClientModule.__testables.getWorkspaceBackgroundJobsStatus(entity);
+        t.false(result.ok);
+        t.true(result.hasRunningJobs);
+        t.is(attempts, scenario === 'retry-fails' ? 2 : 1);
+        t.false(store.getEntity().workspace.url.includes('0.0.0.0'));
+        t.is(store.getEntity().workspace.checkpointBlobPath, scenario === 'replaced-runtime' ? 'replacement-checkpoint' : 'saved-checkpoint');
+    });
+}
+
+test.serial('unresolved placeholder address is never fetched', async t => {
+    const restoreConfig = stubConfig({ workspaceBackend: 'aci', storageConnectionString: '' });
+    const originalFetch = global.fetch;
+    const originalGetUrl = ACIBackend.prototype.getContainerUrl;
+    const entity = { id: 'unresolved-address', workspace: { containerId: 'unresolved-container', url: 'http://0.0.0.0:3100', secret: 'test-secret', status: 'running' } };
+    const store = stubMutableEntityStore(entity);
+    ACIBackend.prototype.getContainerUrl = async () => 'http://0.0.0.0:3100';
+    global.fetch = async () => { t.fail('must not send credentials to an unspecified address'); };
+    t.teardown(() => {
+        global.fetch = originalFetch;
+        ACIBackend.prototype.getContainerUrl = originalGetUrl;
+        store.restore();
+        restoreConfig();
+    });
+    const result = await workspaceClientModule.__testables.getWorkspaceBackgroundJobsStatus(entity);
+    t.false(result.ok);
+    t.true(result.hasRunningJobs);
+});
+
+test.serial('checkpoint backup is not replayed after an ambiguous network failure', async t => {
+    const restoreConfig = stubConfig({ workspaceBackend: 'aci', storageConnectionString: '' });
+    const originalFetch = global.fetch;
+    const originalGetUrl = ACIBackend.prototype.getContainerUrl;
+    const entity = { id: 'backup-no-replay', workspace: {
+        containerId: 'backup-container', url: 'http://172.21.21.21:3100',
+        secret: 'test-secret', status: 'running', checkpointBlobPath: 'saved-checkpoint',
+    } };
+    const store = stubMutableEntityStore(entity);
+    const backupCalls = [];
+    ACIBackend.prototype.getContainerUrl = async () => {
+        t.fail('failed backup must not enter read retry recovery');
+        return 'http://172.21.21.39:3100';
+    };
+    global.fetch = async (url, options) => {
+        if (String(url).endsWith('/backup')) {
+            backupCalls.push({ url: String(url), method: options.method });
+            throw new TypeError('connection closed after backup was accepted');
+        }
+        return { ok: true, status: 200, json: async () => ({ version: '1.0.3' }) };
+    };
+    t.teardown(() => {
+        global.fetch = originalFetch;
+        ACIBackend.prototype.getContainerUrl = originalGetUrl;
+        store.restore();
+        restoreConfig();
+    });
+    const result = await workspaceClientModule.__testables.checkpointWorkspace(entity.id, entity);
+    t.false(result.success);
+    t.deepEqual(backupCalls, [{ url: 'http://172.21.21.21:3100/backup', method: 'POST' }]);
+    t.is(store.getEntity().workspace.checkpointBlobPath, 'saved-checkpoint');
+});
+
 function stubLogger() {
     const original = {
         info: logger.info,
@@ -539,6 +709,108 @@ for (const scenario of ['restore fails', 'concurrent checkpoint and deletion', '
             restorePublication();
             store.restore();
             workspaceClientModule.__testables.resetActivityStateForTest();
+        }
+    });
+}
+
+for (const imageVersion of ['1.0.14', undefined]) {
+    test.serial(`checkpoint recovery outlives probe timeout and retains image ${imageVersion || 'unknown'}`, async t => {
+        const id = 'checkpoint-recovery-deadline';
+        const entity = { id, workspace: {
+            containerId: 'recovery-container', url: 'http://workspace.test:3100',
+            secret: 'old-secret', bootstrapSecret: 'bootstrap-secret', status: 'running', imageVersion,
+        } };
+        const store = stubMutableEntityStore(entity);
+        const restorePublication = stubCheckpointPublication(t, id, 1000000, { baseline: true });
+        const restoreConfig = stubConfig({ workspaceBackend: 'docker', workspaceImageVersion: '1.0.14-security.2' });
+        const originalFetch = global.fetch;
+        let releaseRestore, restoreStarted, probeSignal, restoreSignal;
+        const started = new Promise(resolve => { restoreStarted = resolve; });
+        const gate = new Promise(resolve => { releaseRestore = resolve; });
+        let reconfigured = false;
+        const endpoints = [];
+        global.fetch = async (url, options) => {
+            const endpoint = new URL(url).pathname;
+            endpoints.push(endpoint);
+            if (endpoint === '/health') return { ok: true, status: 200, json: async () => ({ version: '1.0.14' }) };
+            if (endpoint === '/status') {
+                probeSignal ||= options.signal;
+                return { ok: reconfigured, status: reconfigured ? 200 : 401, json: async () => ({ version: '1.0.14' }) };
+            }
+            if (endpoint === '/restore-url') {
+                restoreSignal = options.signal;
+                restoreStarted();
+                await Promise.race([gate, new Promise((_, reject) => {
+                    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+                })]);
+                return { ok: true, status: 200, json: async () => ({ success: true }) };
+            }
+            if (endpoint === '/reconfigure') {
+                reconfigured = true;
+                return { ok: true, status: 200, json: async () => ({ success: true }) };
+            }
+            if (endpoint === '/backup') return { ok: true, status: 200, json: async () => ({ path: '/persist/workspace.tar.gz' }) };
+            t.fail(`unexpected endpoint ${endpoint}`);
+        };
+        const operation = workspaceClientModule.__testables.checkpointWorkspace(id, entity, {
+            timeoutMs: 20, uploadCheckpoint: async () => ({ sizeBytes: 1000000 }),
+        });
+        try {
+            await started;
+            await new Promise(resolve => setTimeout(resolve, 50));
+            t.true(probeSignal.aborted, 'the short caller deadline has elapsed');
+            t.false(restoreSignal.aborted, 'recovery must have its own deadline');
+            t.is(store.getEntity().workspace.status, 'provisioning');
+            const contender = await workspaceClientModule.__testables.checkpointWorkspace(id, store.getEntity());
+            const deletion = await workspaceClientModule.destroyWorkspace(id, store.getEntity());
+            t.false(contender.success);
+            t.regex(contender.error, /in progress/);
+            t.false(deletion.success);
+            t.regex(deletion.error, /in progress/);
+            await t.throwsAsync(() => workspaceClientModule.__testables.reconfigureForEntity(id, store.getEntity(), {
+                containerId: 'recovery-container', url: entity.workspace.url,
+            }, { backendName: 'docker' }, { recoverRuntime: true }), { message: /already in progress/ });
+            t.is(endpoints.filter(endpoint => endpoint === '/restore-url').length, 1);
+            t.false(reconfigured);
+            releaseRestore();
+            const result = await operation;
+            t.true(result.success);
+            t.is(store.getEntity().workspace.status, 'running');
+            t.is(store.getEntity().workspace.imageVersion, imageVersion || null);
+            const next = await workspaceClientModule.__testables.checkpointWorkspace(id, store.getEntity(), {
+                uploadCheckpoint: async () => ({ sizeBytes: 1000000 }),
+            });
+            t.true(next.success, 'lifecycle lease is released after recovery and backup complete');
+        } finally {
+            releaseRestore();
+            await operation;
+            global.fetch = originalFetch;
+            restoreConfig();
+            restorePublication();
+            store.restore();
+            workspaceClientModule.__testables.resetActivityStateForTest();
+        }
+    });
+}
+
+for (const imageVersion of ['1.0.14-security.2', undefined]) {
+    test.serial(`new container reconfiguration records only supplied image ${imageVersion || 'unknown'}`, async t => {
+        const store = stubMutableEntityStore({ id: 'new-image-identity', workspace: {
+            containerId: 'reused-container-name', imageVersion: '1.0.12',
+        } });
+        const restoreConfig = stubConfig({ workspaceImageVersion: 'future-rollout-target' });
+        const originalFetch = global.fetch;
+        global.fetch = async () => ({ ok: true, status: 200 });
+        try {
+            await workspaceClientModule.__testables.reconfigureForEntity('new-image-identity', store.getEntity(), {
+                containerId: 'reused-container-name', containerName: 'reused-container-name',
+                url: 'http://workspace.test:3100', bootstrapSecret: 'bootstrap-secret', imageVersion,
+            }, { backendName: 'docker' });
+            t.is(store.getEntity().workspace.imageVersion, imageVersion || null);
+        } finally {
+            global.fetch = originalFetch;
+            restoreConfig();
+            store.restore();
         }
     });
 }
@@ -1087,7 +1359,7 @@ test.serial('createGenericContainer retries with unique runtime name on Azure cr
             attempts.push(args);
             if (attempts.length === 1) {
                 throw new Error(
-                    "The resource 'workspace-entity-123' already exists in location 'qatarcentral' in resource group 'example-workspaces'. A resource with the same name cannot be created in location 'eastus'. Please select a new resource name."
+                    "The resource 'workspace-entity-123' already exists in location 'eastus' in resource group 'example-workspaces'. A resource with the same name cannot be created in location 'eastus'. Please select a new resource name."
                 );
             }
             return {
@@ -1601,7 +1873,7 @@ test.serial('createGenericContainer does not invent ACI share names when first c
             attempts.push(args);
             if (attempts.length === 1) {
                 throw new Error(
-                    "The resource 'workspace-entity-456' already exists in location 'qatarcentral' in resource group 'example-workspaces'. A resource with the same name cannot be created in location 'eastus'. Please select a new resource name."
+                    "The resource 'workspace-entity-456' already exists in location 'eastus' in resource group 'example-workspaces'. A resource with the same name cannot be created in location 'eastus'. Please select a new resource name."
                 );
             }
             return {
@@ -2210,210 +2482,103 @@ test.serial('hasRunningBackgroundJobs accepts workspace /shell/jobs array respon
     }
 });
 
-test.serial('getWorkspaceBackgroundJobsStatus recovers bootstrap auth before checking jobs', async (t) => {
-    const originalFetch = global.fetch;
-    const entityId = 'entity-background-jobs-auth-recovery';
-    const calls = [];
-    let freshSecret = null;
-    const store = stubMutableEntityStore({
-        id: entityId,
-        workspace: {
-            url: 'http://workspace.test:3100',
-            secret: 'stale-secret',
-            bootstrapSecret: 'bootstrap-secret',
-            containerId: 'workspace-entity-background-jobs-auth-recovery',
-            status: 'running',
-        },
+for (const bootstrapSecret of [undefined, 'bootstrap-secret']) {
+    test.serial(`background-job probe refreshes rotated credentials without restoring (bootstrap: ${Boolean(bootstrapSecret)})`, async t => {
+        const restoreConfig = stubConfig({ workspaceBackend: 'aci', storageConnectionString: '' });
+        const originalFetch = global.fetch;
+        const entity = { id: 'jobs-rotated-secret', workspace: {
+            url: 'http://172.21.21.10:3100', secret: 'stale-secret', bootstrapSecret,
+            containerId: 'same-container', status: 'running', checkpointBlobPath: 'preserved-checkpoint',
+        } };
+        const store = stubMutableEntityStore({ ...entity, workspace: { ...entity.workspace, secret: 'current-secret' } });
+        const secrets = [];
+        global.fetch = async (url, options) => {
+            t.is(String(url), `${entity.workspace.url}/shell/jobs`);
+            const secret = options.headers['x-workspace-secret'];
+            secrets.push(secret);
+            return secret === 'current-secret'
+                ? { ok: true, status: 200, json: async () => [{ processId: 'still-running', status: 'running' }] }
+                : { ok: false, status: 401, json: async () => ({}) };
+        };
+        try {
+            const details = await workspaceClientModule.__testables.getWorkspaceBackgroundJobsStatus(entity);
+            t.true(details.ok);
+            t.true(details.hasRunningJobs);
+            t.is(details.runningJobCount, 1);
+            t.deepEqual(secrets, ['stale-secret', 'current-secret']);
+            t.is(store.getEntity().workspace.checkpointBlobPath, 'preserved-checkpoint');
+        } finally {
+            global.fetch = originalFetch;
+            store.restore(); restoreConfig();
+            workspaceClientModule.__testables.resetActivityStateForTest();
+        }
     });
+}
 
-    global.fetch = async (url, options = {}) => {
-        const urlString = String(url);
-        calls.push({
-            url: urlString,
-            secret: options.headers?.['x-workspace-secret'],
-            hasDispatcher: Boolean(options.dispatcher),
-        });
-        if (urlString.endsWith('/shell/jobs') && options.headers?.['x-workspace-secret'] === 'stale-secret') {
-            return {
-                ok: false,
-                status: 401,
-                statusText: 'Unauthorized',
-                async json() {
-                    return { error: 'Invalid secret' };
-                },
-            };
-        }
-        if (urlString.endsWith('/reconfigure')) {
-            t.is(options.headers?.['x-workspace-secret'], 'bootstrap-secret');
-            const body = JSON.parse(options.body);
-            t.truthy(body.secret);
-            freshSecret = body.secret;
-            return {
-                ok: true,
-                status: 200,
-                async json() {
-                    return { success: true };
-                },
-            };
-        }
-        if (urlString.endsWith('/shell/jobs')) {
-            t.is(options.headers?.['x-workspace-secret'], freshSecret);
-            return {
-                ok: true,
-                status: 200,
-                async json() {
-                    return [];
-                },
-            };
-        }
-        t.fail(`unexpected fetch url ${urlString}`);
+test.serial('background-job probe never follows a replacement runtime from a stale snapshot', async t => {
+    const restoreConfig = stubConfig({ workspaceBackend: 'aci', storageConnectionString: '' });
+    const originalFetch = global.fetch;
+    const entity = { id: 'jobs-replaced-runtime', workspace: {
+        url: 'http://172.21.21.10:3100', secret: 'old-secret', containerId: 'old-container', status: 'running',
+    } };
+    const store = stubMutableEntityStore({ ...entity, workspace: {
+        ...entity.workspace, containerId: 'replacement', secret: 'new-secret',
+    } });
+    let calls = 0;
+    global.fetch = async (_url, options) => {
+        calls++; t.is(options.headers['x-workspace-secret'], 'old-secret');
+        return { ok: false, status: 401, json: async () => ({}) };
     };
-
-    const restorePublication = stubCheckpointPublication(t, 'entity-background-jobs-auth-recovery', 128, { baseline: true });
-    stubRestartRecoveryRoutes(t, { initiallyReset: false });
-
     try {
-        const details = await workspaceClientModule.__testables.getWorkspaceBackgroundJobsStatus(store.getEntity());
-
-        t.true(details.ok);
-        t.false(details.hasRunningJobs);
-        t.true(details.authRecovered);
-        t.is(details.reason, 'no-running-jobs');
-        t.is(details.runningJobCount, 0);
-        t.truthy(freshSecret);
-        t.deepEqual(calls.map(call => call.url), [
-            'http://workspace.test:3100/shell/jobs',
-            'http://workspace.test:3100/reconfigure',
-            'http://workspace.test:3100/shell/jobs',
-        ]);
-        t.is(calls[0].secret, 'stale-secret');
-        t.is(calls[1].secret, 'bootstrap-secret');
-        t.is(calls[2].secret, freshSecret);
+        const result = await workspaceClientModule.__testables.getWorkspaceBackgroundJobsStatus(entity);
+        t.false(result.ok); t.true(result.hasRunningJobs); t.is(calls, 1);
     } finally {
-        restorePublication();
-        global.fetch = originalFetch;
+        global.fetch = originalFetch; store.restore(); restoreConfig();
         workspaceClientModule.__testables.resetActivityStateForTest();
-        store.restore();
     }
 });
 
-test.serial('getWorkspaceBackgroundJobsStatus refreshes ACI URL before bootstrap auth recovery', async (t) => {
-    const restoreConfig = stubConfig({
-        workspaceBackend: 'aci',
+for (const refreshAddress of [false, true]) {
+    test.serial(`background-job probe defers on 401 without restoring (address refresh: ${refreshAddress})`, async t => {
+        const restoreConfig = stubConfig({ workspaceBackend: 'aci', storageConnectionString: '' });
+        const originalFetch = global.fetch;
+        const originalGetContainerUrl = ACIBackend.prototype.getContainerUrl;
+        const entity = { id: 'jobs-probe-auth-failure', workspace: {
+            url: 'http://172.21.21.10:3100', secret: 'stale-secret', bootstrapSecret: 'bootstrap-secret',
+            containerId: 'jobs-probe-container', status: 'running', imageVersion: '1.0.14',
+            checkpointBlobPath: 'preserved-checkpoint',
+        } };
+        const store = stubMutableEntityStore(entity);
+        const calls = [];
+        ACIBackend.prototype.getContainerUrl = async () => refreshAddress ? 'http://172.21.21.11:3100' : null;
+        global.fetch = async (url, options) => {
+            calls.push(String(url));
+            t.true(String(url).endsWith('/shell/jobs'), 'the safety probe must never restore or reconfigure');
+            t.is(options.headers['x-workspace-secret'], 'stale-secret');
+            return { ok: false, status: 401, json: async () => ({ error: 'Invalid secret' }) };
+        };
+        try {
+            const details = await workspaceClientModule.__testables.getWorkspaceBackgroundJobsStatus(entity);
+            t.false(details.ok);
+            t.true(details.hasRunningJobs, 'unverified jobs must block stop/replacement');
+            t.false(details.authRecovered);
+            t.is(details.httpStatus, 401);
+            t.is(details.runningJobCount, null);
+            t.is(store.getEntity().workspace.secret, entity.workspace.secret);
+            t.is(store.getEntity().workspace.status, 'running');
+            t.is(store.getEntity().workspace.checkpointBlobPath, 'preserved-checkpoint');
+            t.deepEqual(calls, refreshAddress
+                ? ['http://172.21.21.10:3100/shell/jobs', 'http://172.21.21.11:3100/shell/jobs']
+                : ['http://172.21.21.10:3100/shell/jobs']);
+        } finally {
+            global.fetch = originalFetch;
+            ACIBackend.prototype.getContainerUrl = originalGetContainerUrl;
+            store.restore();
+            restoreConfig();
+            workspaceClientModule.__testables.resetActivityStateForTest();
+        }
     });
-    const originalFetch = global.fetch;
-    const originalGetContainerUrl = ACIBackend.prototype.getContainerUrl;
-    const entityId = 'entity-background-jobs-url-refresh';
-    const calls = [];
-    let freshSecret = null;
-    const store = stubMutableEntityStore({
-        id: entityId,
-        workspace: {
-            url: 'http://old-ip.test:3100',
-            secret: 'stale-secret',
-            bootstrapSecret: 'bootstrap-secret',
-            containerId: 'workspace-entity-url-refresh',
-            status: 'running',
-        },
-    });
-
-    ACIBackend.prototype.getContainerUrl = async function (containerId) {
-        calls.push({ type: 'getContainerUrl', containerId });
-        return 'http://new-ip.test:3100';
-    };
-
-    global.fetch = async (url, options = {}) => {
-        const urlString = String(url);
-        calls.push({
-            type: 'fetch',
-            url: urlString,
-            secret: options.headers?.['x-workspace-secret'],
-        });
-
-        if (urlString === 'http://old-ip.test:3100/shell/jobs') {
-            t.is(options.headers?.['x-workspace-secret'], 'stale-secret');
-            return {
-                ok: false,
-                status: 401,
-                statusText: 'Unauthorized',
-                async json() {
-                    return { error: 'Invalid secret' };
-                },
-            };
-        }
-
-        if (urlString === 'http://new-ip.test:3100/shell/jobs' &&
-            options.headers?.['x-workspace-secret'] === 'stale-secret') {
-            return {
-                ok: false,
-                status: 401,
-                statusText: 'Unauthorized',
-                async json() {
-                    return { error: 'Invalid secret' };
-                },
-            };
-        }
-
-        if (urlString === 'http://new-ip.test:3100/reconfigure') {
-            t.is(options.headers?.['x-workspace-secret'], 'bootstrap-secret');
-            const body = JSON.parse(options.body);
-            t.truthy(body.secret);
-            freshSecret = body.secret;
-            return {
-                ok: true,
-                status: 200,
-                async json() {
-                    return { success: true };
-                },
-            };
-        }
-
-        if (urlString === 'http://new-ip.test:3100/shell/jobs' &&
-            options.headers?.['x-workspace-secret'] === freshSecret) {
-            return {
-                ok: true,
-                status: 200,
-                async json() {
-                    return [];
-                },
-            };
-        }
-
-        t.fail(`unexpected fetch url ${urlString}`);
-    };
-
-    const restorePublication = stubCheckpointPublication(t, 'entity-background-jobs-url-refresh', 128, { baseline: true });
-    stubRestartRecoveryRoutes(t, { initiallyReset: false });
-
-    try {
-        const details = await workspaceClientModule.__testables.getWorkspaceBackgroundJobsStatus(store.getEntity());
-
-        t.true(details.ok);
-        t.false(details.hasRunningJobs);
-        t.true(details.authRecovered);
-        t.is(store.getEntity().workspace.url, 'http://new-ip.test:3100');
-        t.is(store.getEntity().workspace.secret, freshSecret);
-        t.deepEqual(
-            calls
-                .filter(call => call.type === 'fetch')
-                .map(call => `${call.url} ${call.secret}`),
-            [
-                'http://old-ip.test:3100/shell/jobs stale-secret',
-                'http://new-ip.test:3100/shell/jobs stale-secret',
-                'http://new-ip.test:3100/reconfigure bootstrap-secret',
-                `http://new-ip.test:3100/shell/jobs ${freshSecret}`,
-            ],
-        );
-        t.false(calls.some(call => call.url === 'http://old-ip.test:3100/reconfigure'));
-    } finally {
-        restorePublication();
-        global.fetch = originalFetch;
-        ACIBackend.prototype.getContainerUrl = originalGetContainerUrl;
-        workspaceClientModule.__testables.resetActivityStateForTest();
-        store.restore();
-        restoreConfig();
-    }
-});
+}
 
 test.serial('hasRunningBackgroundJobs allows stop when only completed jobs remain', async (t) => {
     const originalFetch = global.fetch;
@@ -5492,6 +5657,9 @@ test.serial('workspaceRequest aborts stale image reprovision when checkpoint fai
     workspaceClientModule.__testables.resetActivityStateForTest();
     global.fetch = async (url) => {
         const urlString = String(url);
+        if (urlString.endsWith('/shell/jobs')) {
+            return { ok: true, status: 200, json: async () => [] };
+        }
         if (urlString.endsWith('/health')) {
             return {
                 ok: false,
@@ -5680,7 +5848,194 @@ test.serial('workspaceRequest recovers bootstrap auth after refreshed ACI URL re
     }
 });
 
-test.serial('workspaceRequest connection recovery preserves a fresh checkpoint when the recorded ACI container vanished', async (t) => {
+function stubConnectionRecovery(t, { errorCode = 'ECONNRESET', recoverAfter = 0, onProbe, failRetry = false, fakeClock = true } = {}) {
+    const entityId = 'connection-recovery-test';
+    const workspace = {
+        containerId: 'workspace-connection-recovery-test',
+        url: 'http://recovery.test:3100',
+        secret: 'original-secret',
+        status: 'running',
+        imageVersion: '1.0.14',
+        checkpointBlobPath: 'old-checkpoint',
+        checkpointedAt: '2026-09-27T14:04:00.000Z',
+    };
+    const restoreConfig = stubConfig({
+        workspaceBackend: 'aci', storageConnectionString: '', workspaceImageVersion: '1.0.14',
+        workspaceConnectionRecoveryTimeoutMs: 60000,
+    });
+    const store = stubMutableEntityStore({ id: entityId, workspace });
+    const log = stubLogger();
+    const originals = {
+        fetch: global.fetch, now: Date.now, setTimeout: global.setTimeout,
+        url: ACIBackend.prototype.getContainerUrl, info: ACIBackend.prototype.getContainerInfo,
+        remove: ACIBackend.prototype.remove, create: ACIBackend.prototype.createAndStart,
+    };
+    let now = Date.now();
+    const start = now;
+    const state = { entityId, workspace, store, log, requests: 0, probes: 0, delays: [], lifecycle: [], elapsed: () => now - start };
+    if (fakeClock) Date.now = () => now;
+    if (fakeClock) global.setTimeout = (callback, delay, ...args) => {
+        if (delay <= 5000) {
+            state.delays.push(delay);
+            now += delay;
+            return originals.setTimeout(callback, 0, ...args);
+        }
+        return originals.setTimeout(callback, delay, ...args);
+    };
+    ACIBackend.prototype.getContainerUrl = async () => store.getEntity().workspace.url;
+    ACIBackend.prototype.getContainerInfo = async () => ({ exists: true });
+    ACIBackend.prototype.remove = async () => { t.fail('recovery must preserve the container'); };
+    ACIBackend.prototype.createAndStart = async () => { t.fail('recovery must not fork the workspace'); };
+    global.fetch = async (url, options = {}) => {
+        if (String(url).endsWith('/health')) {
+            t.falsy(options.body, 'health probes must not replay the failed command');
+            state.probes++;
+            onProbe?.(state);
+            return { ok: state.probes > recoverAfter, status: state.probes > recoverAfter ? 200 : 503 };
+        }
+        state.requests++;
+        if (state.requests === 1 || failRetry) {
+            throw new TypeError('fetch failed', { cause: Object.assign(new Error('transport failure'), { code: errorCode }) });
+        }
+        return { ok: true, status: 200, json: async () => ({ exitCode: 0, stdout: 'files newer than checkpoint retained' }) };
+    };
+    t.teardown(() => {
+        global.fetch = originals.fetch; Date.now = originals.now; global.setTimeout = originals.setTimeout;
+        ACIBackend.prototype.getContainerUrl = originals.url; ACIBackend.prototype.getContainerInfo = originals.info;
+        ACIBackend.prototype.remove = originals.remove; ACIBackend.prototype.createAndStart = originals.create;
+        store.restore(); restoreConfig(); log.restore(); workspaceClientModule.__testables.resetActivityStateForTest();
+    });
+    state.request = (endpoint = '/status', body = null) => workspaceClientModule.workspaceRequest(entityId, endpoint, body, {
+        onWorkspaceLifecycle: event => state.lifecycle.push(event),
+    });
+    return state;
+}
+
+test.serial('connection recovery waits with backoff and keeps files newer than the checkpoint', async t => {
+    const state = stubConnectionRecovery(t, { recoverAfter: 3 });
+    const result = await state.request();
+    t.true(result.success);
+    t.is(result.stdout, 'files newer than checkpoint retained');
+    t.deepEqual(state.delays, [1000, 2000, 4000]);
+    t.is(state.probes, 4);
+    t.is(state.requests, 2);
+    t.deepEqual(state.store.getEntity().workspace, state.workspace);
+    t.deepEqual(state.lifecycle.map(e => [e.type, e.phase, e.success]), [
+        ['start', 'reconnect', undefined], ['finish', 'reconnect', true],
+    ]);
+});
+
+test.serial('connection recovery retries a shell request that never connected', async t => {
+    const state = stubConnectionRecovery(t, { errorCode: 'ECONNREFUSED' });
+    const result = await state.request('/shell', { command: 'build-pdf' });
+    t.true(result.success);
+    t.is(state.requests, 2);
+    t.is(state.probes, 1);
+    t.deepEqual(state.store.getEntity().workspace, state.workspace);
+});
+
+test.serial('connection recovery does not replay a shell request with an unknown outcome', async t => {
+    const state = stubConnectionRecovery(t);
+    const result = await state.request('/shell', { command: 'append-to-file' });
+    t.false(result.success);
+    t.true(result.outcomeUnknown);
+    t.regex(result.error, /inspect its files or jobs/);
+    t.is(state.requests, 1);
+    t.is(state.probes, 1);
+    t.deepEqual(state.store.getEntity().workspace, state.workspace);
+});
+
+test.serial('connection recovery preserves a file written before a real HTTP response was lost', async t => {
+    const nativeFetch = global.fetch;
+    const state = stubConnectionRecovery(t, { fakeClock: false });
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'workspace-recovery-'));
+    const output = path.join(directory, 'newer-than-checkpoint.txt');
+    let commands = 0;
+    let probes = 0;
+    const server = createServer((request, response) => {
+        if (request.url === '/health') {
+            probes++;
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end('{"status":"ok"}');
+            return;
+        }
+        if (request.url === '/shell') {
+            request.resume();
+            request.on('end', () => {
+                commands++;
+                fs.appendFileSync(output, 'completed PDF build\n');
+                request.socket.destroy();
+            });
+            return;
+        }
+        response.writeHead(404).end();
+    });
+    t.teardown(async () => {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+        fs.rmSync(directory, { recursive: true, force: true });
+    });
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+    });
+    state.workspace.url = `http://127.0.0.1:${server.address().port}`;
+    global.fetch = nativeFetch;
+    const result = await state.request('/shell', { command: 'build PDF' });
+    t.false(result.success);
+    t.true(result.outcomeUnknown);
+    t.is(commands, 1, 'do not replay a command whose response was lost');
+    t.is(probes, 1);
+    t.is(fs.readFileSync(output, 'utf8'), 'completed PDF build\n');
+    t.deepEqual(state.store.getEntity().workspace, state.workspace);
+});
+
+test.serial('connection recovery adopts a replacement installed by another host during the wait', async t => {
+    const state = stubConnectionRecovery(t, {
+        recoverAfter: 1,
+        onProbe: state => state.store.setEntity({ id: state.entityId, workspace: { ...state.workspace, secret: 'replacement-secret' } }),
+    });
+    const result = await state.request();
+    t.true(result.success);
+    t.is(state.store.getEntity().workspace.secret, 'replacement-secret');
+    t.is(state.requests, 2);
+});
+
+test.serial('connection recovery allows the full window but cannot overwrite a concurrent assignment', async t => {
+    const state = stubConnectionRecovery(t, { recoverAfter: Infinity });
+    const store = getEntityStore();
+    const originalCas = store.compareAndSetWorkspace;
+    let claims = 0;
+    store.compareAndSetWorkspace = async () => {
+        claims++;
+        t.is(state.elapsed(), 60000);
+        state.store.setEntity({ id: state.entityId, workspace: { ...state.workspace, containerId: 'other-runtime' } });
+        return false;
+    };
+    try {
+        const result = await state.request();
+        t.false(result.success);
+        t.regex(result.error, /changed before replacement/);
+        t.is(claims, 1);
+        t.true(state.probes > 3);
+        t.true(state.delays.every(delay => delay <= 5000));
+        t.is(state.store.getEntity().workspace.containerId, 'other-runtime');
+        t.is(state.store.getEntity().workspace.status, 'running');
+    } finally { store.compareAndSetWorkspace = originalCas; }
+});
+
+test.serial('a second request failure after healthy recovery preserves the same runtime', async t => {
+    const state = stubConnectionRecovery(t, { failRetry: true });
+    const result = await state.request();
+    t.false(result.success);
+    t.regex(result.error, /failed again after recovery/);
+    t.is(state.requests, 2);
+    t.is(state.probes, 1);
+    t.deepEqual(state.store.getEntity().workspace, state.workspace);
+});
+
+for (const missing of [true, false]) {
+test.serial(`workspaceRequest restores its checkpoint when the ACI container ${missing ? 'vanished' : 'stays unreachable past the recovery window'}`, async (t) => {
     const entityId = 'entity-connection-missing-container';
     const oldContainerId = 'workspace-old-missing-container';
     const legacyShareName = 'workspace-legacy-checkpoint';
@@ -5697,6 +6052,7 @@ test.serial('workspaceRequest connection recovery preserves a fresh checkpoint w
         workspaceMemory: '512m',
         workspaceDiskSize: '10g',
         warmPoolSize: 0,
+        workspaceConnectionRecoveryTimeoutMs: 10,
     });
     const checkpointBlobPath = workspaceClientModule.__testables.workspaceCheckpointBlobPath(entityId);
     const staleWorkspace = {
@@ -5730,7 +6086,7 @@ test.serial('workspaceRequest connection recovery preserves a fresh checkpoint w
     ACIBackend.prototype.getContainerInfo = async function (containerId, containerName) {
         t.is(containerId, oldContainerId);
         t.is(containerName, oldContainerId);
-        return { exists: false, name: containerName, url: null };
+        return { exists: !missing, name: containerName, url: null };
     };
     ACIBackend.prototype.remove = async () => {
         t.fail('a container already missing from ACI should not be removed again');
@@ -5813,6 +6169,8 @@ test.serial('workspaceRequest connection recovery preserves a fresh checkpoint w
         const result = await workspaceClientModule.workspaceRequest(entityId, '/health');
 
         t.true(result.success);
+        const oldCalls = fetchCalls.filter(url => url === 'http://old-missing-workspace.test:3100/health');
+        t.is(oldCalls.length, missing ? 1 : 2);
         t.is(createdContainers.length, 1);
         t.is(createdContainers[0].shareName, legacyShareName);
         t.true(createdContainers[0].mountAzureFiles);
@@ -5832,6 +6190,7 @@ test.serial('workspaceRequest connection recovery preserves a fresh checkpoint w
         restoreConfig();
     }
 });
+}
 
 test.serial('workspaceRequest connection recovery retries a replacement that reuses the ACI name and URL', async (t) => {
     const entityId = 'entity-connection-replaced-runtime';
@@ -5928,7 +6287,7 @@ test.serial('workspaceRequest connection recovery retries a replacement that reu
     }
 });
 
-test.serial('workspaceRequest stale image reprovision proceeds without background-job gate', async (t) => {
+test.serial('workspaceRequest upgrades a stale image after its background jobs finish', async (t) => {
     const entityId = 'entity-stale-image-running-job';
     const restoreConfig = stubConfig({
         workspaceAzureFilesStorageAccountName: 'teststorage',
@@ -6005,7 +6364,7 @@ test.serial('workspaceRequest stale image reprovision proceeds without backgroun
         const urlString = String(url);
         fetchCalls.push(urlString);
         if (urlString.endsWith('/shell/jobs')) {
-            t.fail('stale image reprovision should not block on running background jobs');
+            return { ok: true, status: 200, json: async () => [{ status: 'completed' }] };
         }
 
         if (urlString === 'http://old-workspace.test:3100/health') {
@@ -6095,7 +6454,7 @@ test.serial('workspaceRequest stale image reprovision proceeds without backgroun
         }]);
         t.is(store.getEntity().workspace.url, 'http://new-workspace.test:3100');
         t.is(store.getEntity().workspace.imageVersion, '1.0.14');
-        t.false(fetchCalls.some(url => url.endsWith('/shell/jobs')));
+        t.true(fetchCalls.some(url => url.endsWith('/shell/jobs')));
     } finally {
         workspaceClientModule.__testables.resetActivityStateForTest();
         ACIBackend.prototype.getContainerInfo = originalGetContainerInfo;
@@ -6106,6 +6465,52 @@ test.serial('workspaceRequest stale image reprovision proceeds without backgroun
         restoreConfig();
     }
 });
+
+for (const scenario of ['running-array', 'running-object', 'malformed', 'unavailable']) {
+    test.serial(`workspaceRequest defers stale image replacement when job inventory is ${scenario}`, async (t) => {
+        const entityId = `entity-upgrade-deferred-${scenario}`;
+        const restoreConfig = stubConfig({ workspaceBackend: 'aci', workspaceImageVersion: '1.0.14', warmPoolSize: 0 });
+        const store = stubMutableEntityStore({ id: entityId, workspace: {
+            url: 'http://workspace.test:3100', secret: 'test-secret', containerId: 'workspace-deferred',
+            status: 'running', imageVersion: '1.0.12',
+        } });
+        const originalFetch = global.fetch;
+        const originalGetContainerInfo = ACIBackend.prototype.getContainerInfo;
+        const originalRemove = ACIBackend.prototype.remove;
+        const originalCreateAndStart = ACIBackend.prototype.createAndStart;
+        const lifecycleEvents = [];
+        ACIBackend.prototype.getContainerInfo = async () => ({ exists: true, name: 'workspace-deferred', url: 'http://workspace.test:3100' });
+        ACIBackend.prototype.remove = async () => { t.fail('must preserve busy or unverified workspace'); };
+        ACIBackend.prototype.createAndStart = async () => { t.fail('must not replace busy or unverified workspace'); };
+        global.fetch = async (url) => {
+            if (String(url).endsWith('/shell/jobs')) {
+                if (scenario === 'unavailable') throw new Error('temporary connection failure');
+                const data = scenario === 'running-array' ? [{ status: 'running' }]
+                    : scenario === 'running-object' ? { jobs: [{ status: 'running' }] } : { invalid: true };
+                return { ok: true, status: 200, json: async () => data };
+            }
+            t.true(String(url).endsWith('/health'), 'must continue the original request without checkpointing or resetting');
+            return { ok: true, status: 200, json: async () => ({ status: 'ok', version: '1.0.12' }) };
+        };
+        try {
+            const requests = await Promise.all([1, 2].map(() => workspaceClientModule.workspaceRequest(entityId, '/health', null, {
+                onWorkspaceLifecycle: event => lifecycleEvents.push(event),
+            })));
+            for (const result of requests) t.true(result.success);
+            t.is(store.getEntity().workspace.imageVersion, '1.0.12');
+            t.is(store.getEntity().workspace.containerId, 'workspace-deferred');
+            t.deepEqual(lifecycleEvents, []);
+        } finally {
+            workspaceClientModule.__testables.resetActivityStateForTest();
+            ACIBackend.prototype.getContainerInfo = originalGetContainerInfo;
+            ACIBackend.prototype.remove = originalRemove;
+            ACIBackend.prototype.createAndStart = originalCreateAndStart;
+            global.fetch = originalFetch;
+            store.restore();
+            restoreConfig();
+        }
+    });
+}
 
 test.serial('workspaceRequest stale image self-heals when the recorded ACI container is missing', async (t) => {
     const entityId = 'entity-stale-missing-container';

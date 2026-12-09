@@ -3,6 +3,7 @@
 import logger from '../../../../lib/logger.js';
 import { config } from '../../../../config.js';
 import { getSearchResultId } from '../../../../lib/util.js';
+import { validatePublicWebUrl, archiveViewerNotice, archiveDocumentGuidance } from '../../../../lib/browserService.js';
 
 export default {
     prompt: [],
@@ -12,7 +13,7 @@ export default {
         icon: "🌎",
         function: {
             name: "FetchWebPageContentJina",
-            description: "This tool allows you to fetch and extract the text content from any webpage using the Jina API. This is a great backup tool for web page content if you don't get a good enough response from your other browser tool or are blocked by a website.",
+            description: `This tool allows you to fetch and extract the text content from any webpage using the Jina API. This is a great backup tool for web page content if you don't get a good enough response from your other browser tool or are blocked by a website. ${archiveDocumentGuidance}`,
             parameters: {
                 type: "object",
                 properties: {
@@ -38,10 +39,12 @@ export default {
         }
 
         try {
+            await validatePublicWebUrl(args.url);
             const scrapeUrl = `https://r.jina.ai/${encodeURIComponent(args.url)}`;
             const token = `Bearer ${jinaApiKey}`;
 
             const response = await fetch(scrapeUrl, {
+            signal: AbortSignal.timeout(30000),
             headers: {
                 'Authorization': token
             }
@@ -58,7 +61,8 @@ export default {
                 searchResultId: getSearchResultId(),
                 title: "Webpage Content",
                 url: args.url,
-                content: data
+                content: data,
+                documentNotice: archiveViewerNotice(data),
             };
 
             resolver.tool = JSON.stringify({ toolUsed: "WebPageContent" });
@@ -68,4 +72,4 @@ export default {
             throw e;
         }
     }
-}; 
+};

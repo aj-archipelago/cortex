@@ -85,10 +85,42 @@ test("Dubbing accepts one source and regional target languages, returns FLAC",t=
     t.is(plugin.getFallbackAudioMimeType(),"audio/flac");
 });
 
-test("H3 is blocked both in metadata and direct prediction adapter",t=>{
-    const plugin=create(ReplicateApiPlugin,"replicate-minimax-h3");
-    t.false(plugin.model.metadata.isAvailable);
-    t.throws(()=>plugin.getRequestParameters("scene",{model:plugin.modelName},{prompt:"{{text}}"}),{message:/awaiting a published/});
+test("H3 separates frames from multimodal references across all three variants", t => {
+    const images = refs(9), videos = refs(3, "mp4"), audio = refs(3, "wav");
+    for (const id of ["minimax-h3", "minimax-h3-lite", "minimax-h3-highspeed"]) {
+        const input = build(id, {inputImages: images, inputVideos: videos, inputAudio: audio, duration: 4});
+        t.deepEqual(input.reference_image_urls, images);
+        t.deepEqual(input.reference_video_urls, videos);
+        t.deepEqual(input.reference_audio_urls, audio);
+        t.is(input.duration, 4);
+        t.is(Object.hasOwn(input, "resolution"), id !== "minimax-h3-highspeed");
+        const frame = build(id, {inputImages: [images[0]], inputImageRoles: ["end_frame"]});
+        t.is(frame.last_frame_image, images[0]);
+        t.false(Object.hasOwn(frame, "reference_image_urls"));
+        t.throws(() => build(id, { inputAudio: audio }));
+        t.throws(() => build(id, { inputImages: images, inputImageRoles: ["start_frame"] }));
+    }
+});
+
+test("new model adapters enforce conditional inputs before prediction", t => {
+    const images = refs(2);
+    const frameInputs = { inputImages: images, inputImageRoles: ["start_frame", "end_frame"] };
+    t.throws(() => build("kling-v4-flash", frameInputs));
+    t.throws(() => build("kling-v4.0", { videoReferenceType: "base" }));
+    t.is(build("gemini-omni-1.2-flash", { ...frameInputs, duration: 10 }).last_frame, images[1]);
+    t.throws(() => build("gemini-omni-1.2-flash", { ...frameInputs, duration: 11 }));
+    t.throws(() => build("gemini-omni-1.2-flash", { inputImages: refs(7) }));
+    const edit = build("gemini-omni-1.2-flash", { inputVideos: refs(1, "mp4") });
+    t.false(Object.hasOwn(edit, "duration"));
+    t.false(Object.hasOwn(edit, "aspect_ratio"));
+    t.throws(() => build("ideogram-4-6-precise-edit", { inputImages: images, contextWindow: "0,0,10,256" }));
+    t.throws(() => build("ideogram-4-6-precise-edit", { inputImages: [images[0]], inputImageRoles: ["mask"] }));
+    t.throws(() => build("gpt-image-2.6-sunburst", { outputFormat: "svg", inputImages: images }));
+    t.throws(() => build("gpt-image-2.6-flare", { outputFormat: "svg", numberResults: 2 }));
+    t.throws(() => build("gpt-image-2.6-flare", { background: "transparent", outputFormat: "gif" }));
+    t.throws(() => build("p-video-2-pro-lipsync", { inputVideos: refs(1, "mp4") }));
+    const lipSync = build("p-video-2-pro-lipsync", { inputVideos: refs(1, "mp4"), inputAudio: refs(1, "wav"), disableSafetyFilter: true }, "");
+    t.deepEqual(lipSync, {video: refs(1, "mp4")[0], audio: refs(1, "wav")[0], enable_safety_filter: true});
 });
 
 test("router forwards canonical references and false/zero controls",t=>{

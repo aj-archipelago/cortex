@@ -653,7 +653,7 @@ export default {
         promptDetails: "[]",
     },
     // model: 'oai-gpt41',
-    model: 'gemini-pro-25-vision',
+    model: 'gemini-flash-38-vision',
     timeout: 600,
     stream: true,
 }

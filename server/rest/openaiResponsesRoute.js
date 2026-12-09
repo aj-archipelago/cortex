@@ -4,7 +4,7 @@
 import pubsub from '../pubsub.js';
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../../lib/logger.js';
-import { markWeeklyCostUpstreamRejected } from './weeklyCostMiddleware.js';
+import { nativePassthrough, nativeRequestHeaders } from './nativePassthrough.js';
 import { processRestRequest } from './processRestRequest.js';
 import {
     startSSEStream,
@@ -13,16 +13,13 @@ import {
     resolveModelName,
     handleModelNotFound,
     extractResponseData,
-    readErrorResponseData,
     normalizeUsage,
     normalizeResponseOutputText,
     parseToolCalls,
     generateResponseId,
-    setupPassthroughStreaming,
     logTokenUsage,
 } from './restUtils.js';
-import { modelEndpoints, selectEndpoint, axios, buildLimiterScheduleOptions } from '../../lib/requestExecutor.js';
-import { createParser } from 'eventsource-parser';
+import { modelEndpoints, selectEndpoint } from '../../lib/requestExecutor.js';
 
 // Model types that support native Responses API passthrough (no conversion needed)
 const RESPONSES_MODEL_TYPES = ['OPENAI-RESPONSES'];
@@ -132,171 +129,15 @@ const handleResponsesPassthrough = async (req, res, pathwayModelName) => {
 
     // Build URL and headers
     const url = endpoint.url;
-    const headers = {
-        'Content-Type': 'application/json',
-        ...endpoint.headers
-    };
+    const headers = nativeRequestHeaders(req, endpoint.headers);
 
     logger.info(`[${requestId}] Responses API passthrough: ${model.type} ${isStreaming ? 'streaming' : 'non-streaming'}`);
 
-    const abortController = new AbortController();
-
-    try {
-        // Rate limit via endpoint limiter
-        const response = await endpoint.limiter.schedule(buildLimiterScheduleOptions(requestId), async () => {
-            req.weeklyCostUpstreamStarted = true;
-            return axios({
-                method: 'POST',
-                url,
-                headers,
-                data: requestBody,
-                responseType: isStreaming ? 'stream' : 'json',
-                timeout: 600000, // 10 minute timeout for long responses
-                signal: abortController.signal
-            });
-        });
-
-        if (!isStreaming) {
-            // Non-streaming: just return the response
-            const responseBody = withOutputTextAlias(response.data);
-            logTokenUsage({
-                req,
-                usage: responseBody?.usage,
-                model: responseBody?.model || modelName,
-                route: req.path,
-                requestId
-            });
-            res.json(responseBody);
-            return;
-        }
-
-        // Streaming: pipe SSE directly to client
-        startSSEStream(res);
-
-        const incomingMessage = response.data;
-
-        // Set up SSE parser to forward events
-        let usageLogged = false;
-        const onParse = (event) => {
-            if (event.type === 'event') {
-                let forwardedData = event.data;
-                if (!usageLogged && event.data) {
-                    try {
-                        const parsed = JSON.parse(event.data);
-                        const eventType = parsed?.type;
-                        if (
-                            eventType === 'response.completed' ||
-                            eventType === 'response.incomplete' ||
-                            eventType === 'response.done' ||
-                            eventType === 'response.failed' ||
-                            eventType === 'response.cancelled'
-                        ) {
-                            const usage = parsed.response?.usage || parsed.usage;
-                            logTokenUsage({
-                                req,
-                                usage,
-                                model: parsed.response?.model || parsed.model || modelName,
-                                route: req.path,
-                                requestId
-                            });
-                            usageLogged = Boolean(req._cortexUsageLogged);
-                        }
-
-                        if (
-                            eventType === 'response.output_item.added' &&
-                            parsed.item &&
-                            typeof parsed.item === 'object' &&
-                            !parsed.item.status
-                        ) {
-                            parsed.item = { ...parsed.item, status: 'in_progress' };
-                            forwardedData = JSON.stringify(parsed);
-                        }
-
-                        if (
-                            eventType === 'response.output_item.done' &&
-                            parsed.item &&
-                            typeof parsed.item === 'object' &&
-                            !parsed.item.status
-                        ) {
-                            parsed.item = { ...parsed.item, status: 'completed' };
-                            forwardedData = JSON.stringify(parsed);
-                        }
-
-                        if (
-                            (eventType === 'response.completed' || eventType === 'response.done') &&
-                            parsed.response &&
-                            typeof parsed.response === 'object'
-                        ) {
-                            parsed.response = withOutputTextAlias(parsed.response);
-                            forwardedData = JSON.stringify(parsed);
-                        }
-                    } catch {
-                        // ignore non-JSON events
-                    }
-                }
-                // Forward the raw SSE event directly - no conversion needed!
-                if (!res.writableEnded) {
-                    res.write(`event: ${event.event || 'message'}\n`);
-                    res.write(`data: ${forwardedData}\n\n`);
-                }
-            }
-        };
-
-        const sseParser = createParser(onParse);
-
-        setupPassthroughStreaming({
-            req,
-            res,
-            incomingMessage,
-            sseParser,
-            abortController,
-            requestId,
-            logPrefix: 'Responses API'
-        });
-
-    } catch (error) {
-        markWeeklyCostUpstreamRejected(req, error);
-        const status = error.response?.status || 500;
-        let responseData = error.response?.data;
-        try {
-            responseData = await readErrorResponseData(responseData);
-        } catch (streamError) {
-            logger.warn(`[${requestId}] Could not read Responses API error stream: ${streamError.message}`);
-        }
-
-        // Safely extract error data - avoid circular references from axios response objects
-        const providerError = responseData?.error;
-        const errorData = {
-            type: responseData?.type || providerError?.type || 'error',
-            message: providerError?.message || responseData?.message || responseData?.rawContent || error.message
-        };
-        if (providerError?.code != null) {
-            errorData.code = providerError.code;
-        }
-        if (providerError?.param != null) {
-            errorData.param = providerError.param;
-        }
-
-        if (responseData) {
-            const responseDataText = typeof responseData === 'string'
-                ? responseData
-                : JSON.stringify(responseData);
-            logger.error(`[${requestId}] Responses API error response: ${responseDataText.substring(0, 2000)}`);
-        }
-
-        logger.error(`[${requestId}] Responses API passthrough error: ${status} ${errorData.message}`);
-
-        if (isStreaming && !res.headersSent) {
-            startSSEStream(res);
-            res.write(`event: error\n`);
-            res.write(`data: ${JSON.stringify({ type: "error", error: errorData })}\n\n`);
-            res.end();
-        } else if (!res.headersSent) {
-            res.status(status).json({
-                error: errorData
-            });
-        }
-    }
+    await nativePassthrough({
+        req, res, endpoint, requestId, modelName: modelName, modelType: model.type,
+        protocol: 'responses',
+        prepareRequest: async () => ({ url, headers, data: requestBody }),
+    });
 };
 
 const stringifyIfNeeded = (value) => {

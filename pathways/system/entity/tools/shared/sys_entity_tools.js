@@ -4,12 +4,11 @@ import { findAssistantPage } from '../../../../../lib/assistantDirectory.js';
 import { config } from '../../../../../config.js';
 import logger from '../../../../../lib/logger.js';
 import { getEntityStore } from '../../../../../lib/MongoEntityStore.js';
-import { COLLEAGUE_AGENT_TOOL_NAMES } from '../../../../../lib/colleagueAgentTools.js';
 import { CONCIERGE_AGENT_TOOL_NAMES } from '../../../../../lib/mediaAgentTools.js';
 import { canAccessEntity } from '../../../../../lib/entityPreferences.js';
 
 export const CUSTOM_TOOLS = {};
-const ALWAYS_VISIBLE_LOCAL_TOOL_KEYS = new Set(['workspacessh', 'notifyuser', ...COLLEAGUE_AGENT_TOOL_NAMES]);
+const ALWAYS_VISIBLE_LOCAL_TOOL_KEYS = new Set(['storememory', 'searchmemory', 'workspacessh', 'notifyuser', 'searchinternet', 'fetchwebpagecontent', 'listassistants', 'loadskill', 'readassistanttasks', 'reviewfiles']);
 const WORKSPACE_SSH_TOOL_KEY = 'workspacessh';
 
 export const toOpenAiToolDefinition = (tool) => {
@@ -65,6 +64,11 @@ export const getToolsForEntity = (entityConfig) => {
         delete allTools.notifyuser;
         for (const name of CONCIERGE_AGENT_TOOL_NAMES) delete allTools[name];
     }
+    // Entity-provided tools cannot intercept the platform memory contract.
+    for (const key of ['searchmemory', 'storememory']) {
+        if (normalizedSystemTools[key]) allTools[key] = normalizedSystemTools[key];
+        else delete allTools[key];
+    }
     if (entityConfig?.useMemory === false) {
         delete allTools.searchmemory;
         delete allTools.storememory;
@@ -97,7 +101,7 @@ export const getToolsForEntity = (entityConfig) => {
             entityToolNames.includes(toolName.toLowerCase()) ||
             // Inbox delivery is a baseline capability, including for legacy
             // specialists with explicit tool lists. Execution checks user access.
-            toolName === 'notifyuser' || CONCIERGE_AGENT_TOOL_NAMES.has(toolName)
+            toolName === 'notifyuser' || (!entityConfig?.isSystem && ['searchmemory', 'storememory'].includes(toolName)) || CONCIERGE_AGENT_TOOL_NAMES.has(toolName)
         )
     ), entityConfig);
 
@@ -125,9 +129,10 @@ export const buildLocalToolCatalog = (entityTools = {}) => {
     );
 };
 
-export const getAlwaysVisibleLocalToolDefinitions = (entityTools = {}) => {
+export const getAlwaysVisibleLocalToolDefinitions = (entityTools = {}, remembered = []) => {
+    const selected = new Set([...ALWAYS_VISIBLE_LOCAL_TOOL_KEYS, ...remembered.map(name => name.toLowerCase())]);
     return Object.entries(entityTools)
-        .filter(([toolName]) => ALWAYS_VISIBLE_LOCAL_TOOL_KEYS.has(toolName.toLowerCase()))
+        .filter(([toolName]) => selected.has(toolName.toLowerCase()))
         .map(([, tool]) => toOpenAiToolDefinition(tool));
 };
 

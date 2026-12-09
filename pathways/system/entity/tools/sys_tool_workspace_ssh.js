@@ -478,10 +478,18 @@ function workspaceRequestOptions(args, options = {}) {
     };
 }
 
+// The workspace server expects the process deadline in the POST body.
+// Allow the separate HTTP request to receive the final output after expiry.
+export function foregroundShellRequest(command, seconds) {
+    if (seconds != null && (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0))
+        throw new Error('timeoutSeconds must be a non-negative number');
+    const timeout = Math.max(1, Math.min(600_000, Math.round(timeoutSecondsToMs(seconds))));
+    return { body: { command, timeout }, timeoutMs: timeout + 10_000 };
+}
+
 async function handleShell(command, args, resolver) {
-    const { entityId, timeoutSeconds } = args;
-    const timeoutMs = timeoutSecondsToMs(timeoutSeconds);
-    const result = await workspaceRequest(entityId, '/shell', { command }, workspaceRequestOptions(args, { timeoutMs }));
+    const { body, timeoutMs } = foregroundShellRequest(command, args.timeoutSeconds);
+    const result = await workspaceRequest(args.entityId, '/shell', body, workspaceRequestOptions(args, { timeoutMs }));
 
     if (!result.success && !result.error) {
         result.error = lastMeaningfulLine(result.stderr)
@@ -681,6 +689,8 @@ User files: /cloud-files is the user's cloud storage mount. /workspace/files is 
 
 BUILT-IN COMMANDS — IMPORTANT: The commands below are special commands handled by this tool, NOT bash commands. They MUST be the ENTIRE command string passed to this tool. NEVER combine them with bash syntax — no "cd /workspace && bg ...", no "bg ... && echo done", no embedding them in scripts or subshells. Just pass the built-in command as the complete command string.
 
+For long video conversions, use bg and keep its processId. On continuation, poll the existing job and check its output before retrying or requesting another upload.
+
 • bg <cmd> — run a command in the background (no timeout — suitable for servers, training, etc.). Returns a processId. The background process runs until it exits on its own or the workspace is destroyed.
   CORRECT: command: "bg python train.py"
   CORRECT: command: "bg node server.js"
@@ -717,7 +727,7 @@ Everything else runs as a bash command. Relative and absolute paths both work.`,
                     },
                     timeoutSeconds: {
                         type: 'number',
-                        description: 'Optional timeout in seconds for long-running commands. Defaults to 300 (5 min). reset --destroy has a 900s minimum because it checkpoints before destroying.',
+                        description: 'Optional timeout in seconds for long-running commands. Foreground default 300, maximum 600. Use bg and poll for longer work. reset --destroy has a 900s minimum because it checkpoints before destroying.',
                     },
                 },
                 required: ['command', 'userMessage', 'icon'],

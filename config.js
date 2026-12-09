@@ -79,12 +79,20 @@ var config = convict({
     modelRedirects: {
         format: Object,
         default: {
-            "xai-grok-3": "xai-grok-4-20-reasoning",
-            "xai-grok-4": "xai-grok-4-3",
-            "xai-grok-4-fast-reasoning": "xai-grok-4-20-reasoning",
-            "xai-grok-4-fast-non-reasoning": "xai-grok-4-20-non-reasoning",
-            "xai-grok-4-1-fast-responses": "xai-grok-4-20-responses",
-            "xai-grok-4-responses": "xai-grok-4-20-responses",
+            "xai-grok-3": "xai-grok-4-7",
+            "xai-grok-4": "xai-grok-4-7",
+            "xai-grok-4-3": "xai-grok-4-7",
+            "xai-grok-4-20-reasoning": "xai-grok-4-7",
+            "xai-grok-4-20-non-reasoning": "xai-grok-4-7",
+            "xai-grok-4-20-multi-agent": "xai-grok-4-7",
+            "xai-grok-4-fast-reasoning": "xai-grok-4-7",
+            "xai-grok-4-fast-non-reasoning": "xai-grok-4-7",
+            "xai-grok-4-1-fast-reasoning": "xai-grok-4-7",
+            "xai-grok-4-1-fast-non-reasoning": "xai-grok-4-7",
+            "xai-grok-code-fast-1": "xai-grok-4-7",
+            "xai-grok-4-responses": "xai-grok-4-7-responses",
+            "xai-grok-4-1-fast-responses": "xai-grok-4-7-responses",
+            "xai-grok-4-20-responses": "xai-grok-4-7-responses",
         },
         env: "MODEL_REDIRECTS",
     },
@@ -109,11 +117,22 @@ var config = convict({
         timeoutMs: { format: "nat", default: 8000, env: "CORTEX_PERMISSION_REVIEW_TIMEOUT_MS" },
         maxReviews: { format: "nat", default: 32, env: "CORTEX_PERMISSION_REVIEW_MAX_REVIEWS" },
     },
-    searchCacheEnabled: { format: Boolean, default: false, env: "CORTEX_SEARCH_CACHE_ENABLED" },
+    searchCacheEnabled: { format: Boolean, default: true, env: "CORTEX_SEARCH_CACHE_ENABLED" },
     searchCacheRedisUrl: { format: String, default: "", env: "CORTEX_SEARCH_CACHE_REDIS_URL", sensitive: true },
     searchCacheNamespace: { format: String, default: "", env: "CORTEX_SEARCH_CACHE_NAMESPACE" },
     searchCacheTtlSeconds: { format: "nat", default: 300, env: "CORTEX_SEARCH_CACHE_TTL_SECONDS" },
+    searchCacheGoogleExtendedTtlSeconds: { format: "nat", default: 0, env: "CORTEX_SEARCH_CACHE_GOOGLE_EXTENDED_TTL_SECONDS" },
     searchCacheBraveStorageAllowed: { format: Boolean, default: false, env: "CORTEX_SEARCH_CACHE_BRAVE_STORAGE_ALLOWED" },
+    searchCsePerWindow: { format: "nat", default: 100, env: "CORTEX_SEARCH_CSE_PER_WINDOW" },
+    searchMaxPerWindow: { format: "nat", default: 1000, env: "CORTEX_SEARCH_MAX_PER_WINDOW" },
+    searchWindowSeconds: { format: "nat", default: 3600, env: "CORTEX_SEARCH_WINDOW_SECONDS" },
+    searchMaxPerRun: { format: "nat", default: 30, env: "CORTEX_SEARCH_MAX_PER_RUN" },
+    xSearchMaxPerRun: { format: "nat", default: 3, env: "CORTEX_X_SEARCH_MAX_PER_RUN" },
+    xSearchMaxTurns: { format: "nat", default: 2, env: "CORTEX_X_SEARCH_MAX_TURNS" },
+    agentMaxConcurrent: { format: "nat", default: 6, env: "CORTEX_AGENT_MAX_CONCURRENT" },
+    agentMaxStartsPerHour: { format: "nat", default: 120, env: "CORTEX_AGENT_MAX_STARTS_PER_HOUR" },
+    foundrySearchAgent: { format: String, default: "CortexSearchLuna20261027", env: "CORTEX_FOUNDRY_SEARCH_AGENT" },
+    foundrySearchFreshAgent: { format: String, default: "CortexSearchFreshLuna20261027", env: "CORTEX_FOUNDRY_SEARCH_FRESH_AGENT" },
     enableCache: {
         format: Boolean,
         default: true,
@@ -252,6 +271,8 @@ var config = convict({
             },
             "oai-gpt5-chat": {
                 type: "OPENAI-VISION",
+                useMaxCompletionTokens: true,
+                supportsSamplingParameters: false,
                 url: "https://api.openai.com/v1/chat/completions",
                 headers: {
                     Authorization: "Bearer {{OPENAI_API_KEY}}",
@@ -846,9 +867,17 @@ var config = convict({
                 maxReturnTokens: 65535,
                 supportsStreaming: true,
             },
-            "xai-grok-4-3": {
+            "xai-grok-4-7": {
                 type: "GROK-VISION",
-                emulateOpenAIChatModel: "grok-4.3",
+                emulateOpenAIChatModel: "grok-4.7",
+                restChatAliases: [
+                    "grok-4.3",
+                    "grok-4.20-0309-reasoning",
+                    "grok-4.20-0309-non-reasoning",
+                    "grok-4.20-multi-agent-0309",
+                    "grok-4-1-fast-reasoning",
+                    "grok-4-1-fast-non-reasoning"
+                ],
                 restStreaming: {
                     inputParameters: {
                         stream: false,
@@ -861,66 +890,28 @@ var config = convict({
                     "Content-Type": "application/json",
                 },
                 params: {
-                    model: "grok-4.3",
+                    model: "grok-4.7",
                 },
                 requestsPerSecond: 10,
-                maxTokenLength: 1000000,
-                maxReturnTokens: 128000,
+                maxTokenLength: 500000,
+                maxReturnTokens: 32768,
                 supportsStreaming: true,
                 reasoningEffortMap: {
-                    none: "none",
+                    none: "low",
+                    minimal: "low",
                     low: "low",
                     medium: "medium",
                     high: "high",
+                    xhigh: "xhigh",
+                    max: "xhigh",
                 },
             },
-            "xai-grok-4-20-reasoning": {
-                type: "GROK-VISION",
-                emulateOpenAIChatModel: "grok-4.20-0309-reasoning",
-                restStreaming: {
-                    inputParameters: {
-                        stream: false,
-                        search_parameters: "",
-                    },
-                },
-                url: "https://api.x.ai/v1/chat/completions",
-                headers: {
-                    Authorization: "Bearer {{XAI_API_KEY}}",
-                    "Content-Type": "application/json",
-                },
-                params: {
-                    model: "grok-4.20-0309-reasoning",
-                },
-                requestsPerSecond: 10,
-                maxTokenLength: 2000000,
-                maxReturnTokens: 128000,
-                supportsStreaming: true,
-            },
-            "xai-grok-4-20-non-reasoning": {
-                type: "GROK-VISION",
-                emulateOpenAIChatModel: "grok-4.20-0309-non-reasoning",
-                restStreaming: {
-                    inputParameters: {
-                        stream: false,
-                        search_parameters: "",
-                    },
-                },
-                url: "https://api.x.ai/v1/chat/completions",
-                headers: {
-                    Authorization: "Bearer {{XAI_API_KEY}}",
-                    "Content-Type": "application/json",
-                },
-                params: {
-                    model: "grok-4.20-0309-non-reasoning",
-                },
-                requestsPerSecond: 10,
-                maxTokenLength: 2000000,
-                maxReturnTokens: 128000,
-                supportsStreaming: true,
-            },
-            "xai-grok-4-20-multi-agent": {
+            "xai-grok-4-7-responses": {
                 type: "GROK-RESPONSES",
-                emulateOpenAIChatModel: "grok-4.20-multi-agent-0309",
+                emulateOpenAIChatModel: "grok-4.7-search",
+                restChatAliases: [
+                    "grok-4.20-0309-search"
+                ],
                 restStreaming: {
                     inputParameters: {
                         stream: true,
@@ -934,80 +925,14 @@ var config = convict({
                     "Content-Type": "application/json",
                 },
                 params: {
-                    model: "grok-4.20-multi-agent-0309",
-                },
-                requestsPerSecond: 10,
-                maxTokenLength: 2000000,
-                maxReturnTokens: 128000,
-                supportsStreaming: true,
-            },
-            "xai-grok-4-20-responses": {
-                type: "GROK-RESPONSES",
-                emulateOpenAIChatModel: "grok-4.20-0309-search",
-                restStreaming: {
-                    inputParameters: {
-                        stream: true,
-                        tools: "",
-                        inline_citations: true,
+                    model: "grok-4.7",
+                    reasoning: {
+                        effort: "low",
                     },
                 },
-                url: "https://api.x.ai/v1/responses",
-                headers: {
-                    Authorization: "Bearer {{XAI_API_KEY}}",
-                    "Content-Type": "application/json",
-                },
-                params: {
-                    model: "grok-4.20-0309-non-reasoning",
-                },
                 requestsPerSecond: 10,
-                maxTokenLength: 2000000,
-                maxReturnTokens: 128000,
-                supportsStreaming: true,
-            },
-            "xai-grok-4-1-fast-reasoning": {
-                type: "GROK-VISION",
-                url: "https://api.x.ai/v1/chat/completions",
-                headers: {
-                    Authorization: "Bearer {{XAI_API_KEY}}",
-                    "Content-Type": "application/json",
-                },
-                params: {
-                    model: "grok-4-1-fast-reasoning",
-                },
-                requestsPerSecond: 10,
-                maxTokenLength: 2000000,
-                maxReturnTokens: 128000,
-                supportsStreaming: true,
-            },
-            "xai-grok-4-1-fast-non-reasoning": {
-                type: "GROK-VISION",
-                emulateOpenAIChatModel: "grok-4-1-fast-non-reasoning",
-                url: "https://api.x.ai/v1/chat/completions",
-                headers: {
-                    Authorization: "Bearer {{XAI_API_KEY}}",
-                    "Content-Type": "application/json",
-                },
-                params: {
-                    model: "grok-4-1-fast-non-reasoning",
-                },
-                requestsPerSecond: 10,
-                maxTokenLength: 2000000,
-                maxReturnTokens: 128000,
-                supportsStreaming: true,
-            },
-            "xai-grok-code-fast-1": {
-                type: "GROK-VISION",
-                url: "https://api.x.ai/v1/chat/completions",
-                headers: {
-                    Authorization: "Bearer {{XAI_API_KEY}}",
-                    "Content-Type": "application/json",
-                },
-                params: {
-                    model: "grok-code-fast-1",
-                },
-                requestsPerSecond: 10,
-                maxTokenLength: 2000000,
-                maxReturnTokens: 128000,
+                maxTokenLength: 500000,
+                maxReturnTokens: 32768,
                 supportsStreaming: true,
             },
             "apptek-translate": {
@@ -1136,6 +1061,11 @@ var config = convict({
         default: null,
         env: "CORTEX_BROWSER_URL",
     },
+    browserServiceResourceId: {
+        format: String,
+        default: null,
+        env: "CORTEX_BROWSER_ACI_RESOURCE_ID",
+    },
     jinaApiKey: {
         format: String,
         default: null,
@@ -1208,6 +1138,12 @@ var config = convict({
         default: "",
         env: "WORKSPACE_HOST",
         doc: "Hostname/IP for reaching workspace containers. Set when Docker runs on a remote host. Empty = auto (localhost or Docker DNS).",
+    },
+    workspaceConnectionRecoveryTimeoutMs: {
+        format: "nat",
+        default: 60000,
+        env: "WORKSPACE_CONNECTION_RECOVERY_TIMEOUT_MS",
+        doc: "Health-check recovery window before replacing an unreachable workspace. Default 60 seconds. Set 0 to skip the recovery window.",
     },
     workspaceIdleTimeoutMs: {
         format: Number,
@@ -1371,7 +1307,12 @@ if (config.get("gcpServiceAccountKey")) {
 const azureAuthTokenHelper = new AzureAuthTokenHelper(
     config.getProperties(),
 );
-config.set("azureAuthTokenHelper", azureAuthTokenHelper);
+// Convict clones values on get(). Keep the SDK credential and its token cache
+// on one instance across requests, model probes and ARM calls.
+config.set("azureAuthTokenHelper", {
+    getAccessToken: azureAuthTokenHelper.getAccessToken.bind(azureAuthTokenHelper),
+    getTokenCredential: azureAuthTokenHelper.getTokenCredential.bind(azureAuthTokenHelper),
+});
 
 // Load dynamic pathways from JSON file or cloud storage
 const createDynamicPathwayManager = async (config, basePathway) => {
@@ -1703,6 +1644,7 @@ const buildModels = (config) => {
                         headers: model.headers,
                         params: model.params,
                         requestsPerSecond: model.requestsPerSecond,
+                        ...(model.auth ? { auth: model.auth } : {}),
                     },
                 ],
             };

@@ -4,7 +4,7 @@ import { fileURLToPath } from "url";
 import test from "ava";
 import axios from "axios";
 import nock from "nock";
-import XLSX from "xlsx";
+import XLSX from "../src/utils/xlsx.js";
 import { FileConversionService } from "../src/services/FileConversionService.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -242,4 +242,14 @@ test("ensureConvertedVersion accepts container parameter", async (t) => {
 
   t.truthy(result);
   t.is(result.url, fileInfo.url); // Should return original for non-convertible file
+});
+
+test("conversion logs omit filenames and original signed URLs", async t => {
+  const lines = [];
+  const service = new FileConversionService({ log: (...args) => lines.push(args) });
+  const path = join(t.context.testDir, "private-filename.txt");
+  const result = await service.convertFile(path, "https://example.test/file?sig=synthetic-value");
+  t.false(result.converted);
+  t.false(JSON.stringify(lines).includes("synthetic-value"));
+  t.false(JSON.stringify(lines).includes("private-filename"));
 });

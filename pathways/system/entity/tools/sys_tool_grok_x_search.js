@@ -1,8 +1,35 @@
 // sys_tool_grok_x_search.js
 // Tool pathway that handles Grok X Platform search using the new Responses API with search tools
+import { config } from '../../../../config.js';
 import { callPathway } from '../../../../lib/pathwayTools.js';
 import logger from '../../../../lib/logger.js';
 import { getSearchResultId, extractCitationTitle } from '../../../../lib/util.js';
+import { executeSearchRequest } from '../../../../lib/searchCacheRuntime.js';
+import { admitSearch } from '../../../../lib/searchPolicyRuntime.js';
+import { searchLimitError } from '../../../../lib/searchPolicy.js';
+import { requestState } from '../../../../server/requestState.js';
+
+const X_SEARCH_CACHE_URL = 'https://api.x.ai/v1/responses/x_search';
+const X_SEARCH_DEFAULT_MAX_RESULTS = 10;
+const X_SEARCH_MAX_RESULTS_CAP = 25;
+const X_SEARCH_MAX_OUTPUT_TOKENS = 4096;
+
+export function takeRunXSearchSlot(state, max = 3) {
+    if ((state.xSearchRequests || 0) >= max) {
+        throw searchLimitError(
+            'This agent run has reached its X platform search limit. Finish using the X posts already retrieved.',
+            'X_SEARCH_RUN_LIMITED',
+            0,
+        );
+    }
+    state.xSearchRequests = (state.xSearchRequests || 0) + 1;
+}
+
+export function clampXSearchMaxResults(value) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed <= 0) return X_SEARCH_DEFAULT_MAX_RESULTS;
+    return Math.max(1, Math.min(Math.floor(parsed), X_SEARCH_MAX_RESULTS_CAP));
+}
 
 export default {
     prompt: [],
@@ -16,14 +43,14 @@ export default {
         toDate: '',
         enableImageUnderstanding: false,
         enableVideoUnderstanding: false,
-        maxResults: 10
+        maxResults: X_SEARCH_DEFAULT_MAX_RESULTS
     },
     toolDefinition: { 
         type: "function",
         icon: "🔍",
         function: {
             name: "SearchXPlatform",
-            description: "This tool allows you to search the X platform (formerly Twitter) for current posts, discussions, and real-time information. Use this for finding recent social media content, trending topics, public opinions, and real-time updates. This tool can be slow - 10-60s per search, so only use it when you really want X platform information. Always call this tool in parallel rather than serially if you have several searches to do as it will be faster.",
+            description: "Search the X platform (formerly Twitter) for current posts, discussions, and real-time social media updates. This tool runs an autonomous multi-query search agent under the hood and can take 10-60s and incur per-search costs, so only use it when X platform content is specifically needed. Combine related keywords, angles, or handles into a single SearchXPlatform call rather than issuing multiple parallel calls for the same topic.",
             parameters: {
                 type: "object",
                 properties: {
@@ -59,19 +86,19 @@ export default {
                     },
                     enableImageUnderstanding: {
                         type: "boolean",
-                        description: "Enable the agent to analyze images found in X posts",
+                        description: "Only set true when the user explicitly asks to inspect images inside X posts (adds significant latency and cost).",
                         default: false
                     },
                     enableVideoUnderstanding: {
                         type: "boolean",
-                        description: "Enable the agent to analyze videos found in X posts",
+                        description: "Only set true when the user explicitly asks to inspect videos inside X posts (adds significant latency and cost).",
                         default: false
                     },
                     maxResults: {
                         type: "number",
-                        description: "Maximum number of search results to return (default: 10)",
+                        description: "Maximum number of search results to return (default: 10, max: 25)",
                         minimum: 1,
-                        maximum: 50,
+                        maximum: 25,
                         default: 10
                     }
                 },
@@ -134,13 +161,21 @@ export default {
                 x_search: Object.keys(xSearchConfig).length > 0 ? xSearchConfig : true
             };
 
-            // Call the Grok Live Search pathway with the current 4.20-backed Responses wrapper.
-            const { model, text, ...restArgs } = args;
-            
-            // Construct a prompt that asks for structured output with rich metadata
+            // Call the Grok Live Search pathway with the current Grok 4.7 Responses wrapper.
+            const { text } = args;
+            const effectiveMaxResults = clampXSearchMaxResults(args.maxResults);
+            const effectiveMaxTurns = Math.max(1, Number(config.get('xSearchMaxTurns')) || 2);
+            const rootRequestId = resolver?.rootRequestId || resolver?.requestId;
+            if (rootRequestId) {
+                const runState = requestState[rootRequestId] ||= {};
+                takeRunXSearchSlot(runState, config.get('xSearchMaxPerRun'));
+            }
+
+            // Construct a prompt that asks for bounded structured output with rich metadata
             // IMPORTANT: Tell Grok NOT to add inline citations to every field - only put the citation at the end with the Link
             const structuredPrompt = `Search X for: ${text}
 
+Return at most ${effectiveMaxResults} of the most relevant X posts. Be concise and avoid unnecessary extra search rounds once you have enough relevant posts.
 For each X post you find, provide this structured information. IMPORTANT: Do NOT add inline citations [[N]](url) to each field - only include ONE citation per post at the very end after the Link field.
 
 Format each post as:
@@ -152,23 +187,81 @@ Format each post as:
    **Media**: Images/videos or None
    **Link**: https://x.com/handle/status/id [[1]](url)
 
-Return posts as a numbered list. Keep metadata fields clean without inline citations - the citation goes ONLY at the end of each post entry.`;
+Return posts as a numbered list (maximum ${effectiveMaxResults} posts). Keep metadata fields clean without inline citations - the citation goes ONLY at the end of each post entry.`;
 
-            const result = await callPathway('grok_live_search', { 
-                ...restArgs,
-                text: structuredPrompt,
-                model: 'xai-grok-4-20-responses',
-                tools: JSON.stringify(tools),
-                inline_citations: true
-            }, resolver);
-            
-            if (resolver.errors && resolver.errors.length > 0) {
-                const errorMessages = Array.isArray(resolver.errors) 
-                    ? resolver.errors.map(err => err.message || err)
-                    : [resolver.errors.message || resolver.errors];
-                const errorMessageStr = errorMessages.join('; ');
-                return JSON.stringify({ error: errorMessageStr, recoveryMessage: "This tool failed. You should try the backup tool for this function." });
+            const normalizedParams = {
+                model: 'xai-grok-4-7-responses',
+                text: String(text || ''),
+                allowed_x_handles: xSearchConfig.allowed_x_handles ? [...xSearchConfig.allowed_x_handles].sort() : undefined,
+                excluded_x_handles: xSearchConfig.excluded_x_handles ? [...xSearchConfig.excluded_x_handles].sort() : undefined,
+                from_date: xSearchConfig.from_date || undefined,
+                to_date: xSearchConfig.to_date || undefined,
+                enable_image_understanding: Boolean(xSearchConfig.enable_image_understanding),
+                enable_video_understanding: Boolean(xSearchConfig.enable_video_understanding),
+                maxResults: effectiveMaxResults,
+                maxTurns: effectiveMaxTurns,
+            };
+
+            const searchRequest = {
+                url: X_SEARCH_CACHE_URL,
+                params: normalizedParams,
+                headers: {},
+                requestId: resolver?.requestId,
+                pathwayResolver: resolver,
+                searchCache: {
+                    provider: 'xai_x_search',
+                    logicalParams: {
+                        count: effectiveMaxResults,
+                        freshness: effectiveFromDate || effectiveToDate || '',
+                    },
+                },
+            };
+
+            const cachedResponse = await executeSearchRequest(searchRequest, async () => {
+                await admitSearch(searchRequest);
+                let childResolver;
+                const rawText = await callPathway('grok_live_search', {
+                    text: structuredPrompt,
+                    model: 'xai-grok-4-7-responses',
+                    tools: JSON.stringify(tools),
+                    inline_citations: true,
+                    stream: false,
+                    max_turns: effectiveMaxTurns,
+                    max_output_tokens: X_SEARCH_MAX_OUTPUT_TOKENS,
+                }, resolver, child => { childResolver = child; });
+
+                if (childResolver?.errors?.length || typeof rawText !== 'string' || !rawText.trim()) {
+                    return {
+                        status: 502,
+                        headers: {},
+                        data: { error: 'X search returned no usable response.' },
+                    };
+                }
+
+                // The parent also holds citations from other tools and searches.
+                const rawCitations = (childResolver?.pathwayResultData?.citations || [])
+                    .map(c => typeof c === 'string' ? { url: c } : { title: c?.title, url: c?.url, content: c?.content })
+                    .filter(c => c.url);
+
+                return {
+                    status: 200,
+                    headers: {},
+                    data: {
+                        text: rawText || '',
+                        citations: rawCitations,
+                        searchResults: rawCitations,
+                    },
+                };
+            });
+
+            if (cachedResponse?.data?.error) {
+                return JSON.stringify({ error: cachedResponse.data.error, recoveryMessage: "This tool failed. You should try the backup tool for this function." });
             }
+
+            const result = cachedResponse?.data?.text || '';
+            const effectiveResultData = {
+                citations: cachedResponse?.data?.citations || [],
+            };
 
             // Transform response to match expected SearchResponse format
             function transformToSearchResponse(resultData, result) {
@@ -278,6 +371,7 @@ Return posts as a numbered list. Keep metadata fields clean without inline citat
                 // Process citations array
                 if (Array.isArray(citations)) {
                     citations.forEach(citation => {
+                        if (finalSearchResults.length >= effectiveMaxResults) return;
                         const searchResultId = citation.searchResultId || getSearchResultId();
                         
                         // Check if we already have this URL in searchResults
@@ -343,7 +437,7 @@ Return posts as a numbered list. Keep metadata fields clean without inline citat
                     inlineCitations.add(citationUrl);
                     
                     // If we haven't already processed this URL, add it to search results
-                    if (!citationToIdMap.has(citationUrl)) {
+                    if (!citationToIdMap.has(citationUrl) && finalSearchResults.length < effectiveMaxResults) {
                         const searchResultId = getSearchResultId();
                         citationToIdMap.set(citationUrl, searchResultId);
                         
@@ -430,10 +524,11 @@ Return posts as a numbered list. Keep metadata fields clean without inline citat
                 };
             }
 
+            resolver.pathwayResultData ||= {};
             resolver.pathwayResultData.toolUsed = 'SearchXPlatform';
            
             // Transform the CortexResponse and return the search response
-            const transformedData = transformToSearchResponse(resolver.pathwayResultData, result);
+            const transformedData = transformToSearchResponse(effectiveResultData, result);
             return JSON.stringify({ 
                 _type: "SearchResponse", 
                 value: transformedData.searchResults,
@@ -441,6 +536,9 @@ Return posts as a numbered list. Keep metadata fields clean without inline citat
             });
         } catch (e) {
             const errorMessage = e?.message || e?.toString() || String(e);
+            if (e.code?.startsWith('SEARCH_') || e.code === 'X_SEARCH_RUN_LIMITED') {
+                return JSON.stringify({ error: errorMessage, code: e.code, retryAfterSeconds: e.retryAfterSeconds });
+            }
             logger.error(`Error in Grok X Platform search: ${errorMessage}`);
             
             // Return error response instead of throwing so agent can see and adjust

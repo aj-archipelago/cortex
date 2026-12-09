@@ -1,156 +1,126 @@
 import { memoryArgs } from '../../../../lib/entityPreferences.js';
 // sys_tool_store_memory.js
 // Entity tool that allows the agent to store information to memory
-import { callPathway } from '../../../../lib/pathwayTools.js';
+import {
+    advanceMemoryToolScope,
+    assistantMemory,
+    checkMemoryToolScope,
+    getMemoryToolEpoch,
+    resolveMemoryReference,
+    serializeMemoryWrite,
+} from '../../../../lib/assistantMemory.js';
+import { editNotes } from '../../../../lib/assistantMemoryRecords.js';
 
 export default {
-    prompt:
-        [],
+    prompt: [],
     model: 'oai-gpt41-mini',
 
-    toolDefinition: [{
-        type: "function",
-        icon: "💾",
-        toolCost: 1,
-        function: {
-            name: "StoreMemory",
-            description: "Use this tool to store information to your memory. Use this when the user asks you to remember something, or when you want to save important information from the conversation for future reference.",
-            parameters: {
-                type: "object",
-                properties: {
-                    memories: {
-                        type: "array",
-                        items: {
-                            type: "object",
-                            properties: {
-                                content: {
-                                    type: "string",
-                                    description: "The content of the memory to store. Be specific about the information to remember."
-                                },
-                                section: {
-                                    type: "string",
-                                    enum: ["memoryUser", "memorySelf", "memoryDirectives", "memoryTopics"],
-                                    description: "Optional: Which memory section to store this in. Use 'memoryUser' for information about the user, 'memorySelf' for information about yourself, 'memoryDirectives' for instructions/directives, or 'memoryTopics' for conversation topics. Defaults to 'memoryUser' if not specified."
-                                },
-                                priority: {
-                                    type: "number",
-                                    enum: [1, 2, 3],
-                                    description: "Optional: Priority level for this specific memory (1=highest, 2=medium, 3=lowest). Defaults to 3 if not specified."
-                                }
-                            },
-                            required: ["content"]
+    toolDefinition: [
+        {
+            type: 'function',
+            icon: '💾',
+            function: {
+                name: 'StoreMemory',
+                description:
+                    'Save durable facts and recurring preferences even when mentioned in passing. Respect requests to keep information out of memory in any language. Replace or forget a searched note by ID.',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        action: {
+                            type: 'string',
+                            enum: ['add', 'replace', 'forget'],
+                            description:
+                                'Use replace for corrections and forget for deletion. Add creates a separate note.',
                         },
-                        description: "Array of memories to store. Each memory should have a 'content' field with the information to remember, and optionally 'section' and 'priority' fields. You can store multiple memories in different sections in a single call."
+                        id: {
+                            type: 'string',
+                            description: 'Required for replace or forget. Use the note ID from SearchMemory.',
+                        },
+                        content: {
+                            type: 'string',
+                            description:
+                                'Full new note for add or replace. Copy identifiers exactly. Omit for forget.',
+                        },
+                        section: {
+                            type: 'string',
+                            enum: ['memoryUser', 'memorySelf', 'memoryDirectives', 'memoryTopics'],
+                            description:
+                                'New notes default to memoryUser; standing instructions belong in memoryDirectives.',
+                        },
+                        priority: { type: 'string', enum: ['1', '2', '3'] },
+                        userMessage: {
+                            type: 'string',
+                            description:
+                                "A user-friendly message that describes what you're doing with this tool",
+                        },
                     },
-                    userMessage: {
-                        type: "string",
-                        description: "A user-friendly message that describes what you're doing with this tool"
-                    }
+                    required: ['action'],
                 },
-                required: ["memories", "userMessage"]
-            }
-        }
-    }],
+            },
+        },
+    ],
 
-    executePathway: async ({args, runAllPrompts, resolver}) => {
-        // Check if memory is enabled for this entity
-        if (args.useMemory === false) {
-            return JSON.stringify({
-                error: 'Memory storage is disabled for this entity. Cannot store memories when useMemory is false.'
-            });
+    requestLoggingDisabled: true,
+    executePathway: async ({ args, resolver }) => {
+        checkMemoryToolScope(args, true);
+        if (args.assistantMemoryEnabled === false || args.memoryLearning === false) {
+            return JSON.stringify({ error: 'Memory learning is disabled for this entity.' });
         }
-
-        if (args.memoryLearning === false) return JSON.stringify({ error: 'Memory learning is disabled for this entity.' });
         const { contextId, contextKey } = memoryArgs(args);
-        if (!contextId) {
-            return JSON.stringify({
-                error: 'contextId is required. It should be provided via agentContext or contextId parameter.'
+        // The old public tool accepted batches. Keep those callers working;
+        // the model-facing contract gives each call one explicit operation.
+        const requested = args.memories ?? [args];
+        if (!Array.isArray(requested) || !requested.length || (!args.memories && !args.action)) {
+            throw new Error('Choose add, replace or forget.');
+        }
+        const items = await serializeMemoryWrite(async () => {
+            let revision = args.expectedRevision;
+            const resolved = requested.map(({ action = 'add', id, content, section, priority }) => {
+                const item = { action, id, content, section, priority };
+                if (action === 'add') {
+                    if (id) throw new Error('Use replace to edit an existing note or forget to remove it.');
+                    return item;
+                }
+                const ref = resolveMemoryReference(item.id);
+                if (!ref) return item;
+                if (revision && revision !== ref.revision)
+                    throw new Error('Memory changed. Search again before editing.');
+                revision = ref.revision;
+                return { ...item, id: ref.id };
             });
-        }
-
-        // Validate memories array
-        if (!args.memories || !Array.isArray(args.memories) || args.memories.length === 0) {
-            return JSON.stringify({ error: 'memories must be a non-empty array' });
-        }
-
-        const validSections = ['memoryUser', 'memorySelf', 'memoryDirectives', 'memoryTopics'];
-        const defaultPriority = 3;
-        const timestamp = new Date().toISOString();
-
-        // Group memories by section
-        const memoriesBySection = {};
-
-        // Validate and group memories
-        for (const memory of args.memories) {
-            if (!memory.content || typeof memory.content !== 'string') {
-                return JSON.stringify({ error: 'Each memory must have a content field that is a string' });
+            if (resolved.some((item) => item.action && item.action !== 'add') && !revision) {
+                throw new Error('Search memory before replacing or forgetting a note.');
             }
-
-            const section = memory.section || 'memoryUser';
-            if (!validSections.includes(section)) {
-                return JSON.stringify({ error: `Invalid section: ${section}. Must be one of: ${validSections.join(', ')}` });
-            }
-
-            // Use memory-specific priority if it's valid (1, 2, or 3), otherwise use default.
-            const parsedPriority = Number.parseInt(memory.priority, 10);
-            const priority = [1, 2, 3].includes(parsedPriority)
-                ? parsedPriority
-                : defaultPriority;
-
-            // Format as: priority|timestamp|content
-            const memoryLine = `${priority}|${timestamp}|${memory.content}`;
-
-            if (!memoriesBySection[section]) {
-                memoriesBySection[section] = [];
-            }
-            memoriesBySection[section].push(memoryLine);
-        }
-
-        // Store memories in each section
-        const results = {};
-        const sectionCounts = {};
-
-        for (const [section, memoryLines] of Object.entries(memoriesBySection)) {
-            // Read current memory for the section
-            let currentMemory = await callPathway('sys_read_memory', {
-                contextId: contextId,
-                section: section,
-                contextKey: contextKey
-            });
-
-            // Combine existing memory with new memories
-            const updatedMemory = currentMemory
-                ? (currentMemory.trim() ? currentMemory + '\n' : '') + memoryLines.join('\n')
-                : memoryLines.join('\n');
-
-            // Save directly to memory
-            const result = await callPathway('sys_save_memory', {
-                contextId: contextId,
-                section: section,
-                aiMemory: updatedMemory,
-                contextKey: contextKey
-            });
-
-            results[section] = result;
-            sectionCounts[section] = memoryLines.length;
-        }
-
-        const totalCount = args.memories.length;
-        const sectionsList = Object.keys(sectionCounts).join(', ');
-
-        resolver.tool = JSON.stringify({
-            toolUsed: "memory",
-            action: "store",
-            sections: Object.keys(sectionCounts),
-            count: totalCount
+            const timestamp = new Date().toISOString();
+            const committed = await assistantMemory().update(
+                contextId,
+                contextKey,
+                (archive) => {
+                    const next = editNotes(archive, resolved, timestamp);
+                    if (resolved.some((item) => item.action === 'replace' || item.action === 'forget'))
+                        next.memoryContext = '';
+                    return next;
+                },
+                revision,
+                {
+                    operationId:
+                        args._parentToolCallId &&
+                        JSON.stringify([args._toolRequestId, args._parentToolCallId, resolved]),
+                    epoch: getMemoryToolEpoch(args),
+                }
+            );
+            advanceMemoryToolScope(
+                revision,
+                committed,
+                resolved.filter((item) => item.action !== 'add').map((item) => item.id)
+            );
+            return resolved;
         });
-
+        resolver.tool = JSON.stringify({ toolUsed: 'memory', action: 'store', count: items.length });
         return JSON.stringify({
             success: true,
-            message: `Successfully stored ${totalCount} memory item(s) across ${Object.keys(sectionCounts).length} section(s): ${sectionsList}`,
-            count: totalCount,
-            sections: sectionCounts,
-            results: results
+            actions: items.map((item) => item.action),
+            count: items.length,
         });
-    }
-}
+    },
+};

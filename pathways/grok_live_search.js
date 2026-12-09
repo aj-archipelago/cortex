@@ -9,9 +9,8 @@ export default {
             ]}),
         ],
 
-    // Default to the current Responses API search wrapper.
-    // Legacy Grok search model ids now redirect to this 4.20-backed pathway.
-    model: 'xai-grok-4-20-responses',
+    // Default to the current Grok 4.7 Responses API search wrapper (low reasoning effort).
+    model: 'xai-grok-4-7-responses',
     useInputChunking: false,
     inputParameters: {
         stream: true,
@@ -20,6 +19,10 @@ export default {
         tools: '{"web_search":true,"x_search":true}',
         // Enable inline citations by default
         inline_citations: true,
+        // Optional cap on autonomous xAI Responses API tool-calling turns
+        max_turns: 0,
+        // Bound search response size
+        max_output_tokens: 4096,
         // Legacy search_parameters format - will be converted to tools format by the plugin
         search_parameters: ''
     }
