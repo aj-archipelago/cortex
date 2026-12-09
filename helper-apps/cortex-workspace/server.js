@@ -1,4 +1,5 @@
 import express from 'express';
+import { rateLimit } from 'express-rate-limit';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync as shellExecSync } from 'node:child_process';
@@ -88,6 +89,17 @@ app.get('/health', (_req, res) => {
 
 app.use(requireAuth);
 
+// One authenticated owner controls this container. Share a transfer quota across
+// clients so reconnects or IP changes cannot flood disk I/O with new requests.
+const fileTransferLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 120,
+    keyGenerator: () => 'workspace',
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Too many file transfers. Retry after the current minute.' },
+});
+
 // Shell execution
 app.post('/shell', wrap(async (req, res) => {
     const { command, cwd, timeout, background, processId } = req.body;
@@ -104,8 +116,15 @@ app.post('/shell', wrap(async (req, res) => {
         return res.json(execBackground(command, { cwd, timeout }));
     }
 
-    const result = await execSync(command, { cwd, timeout });
-    res.json(result);
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    res.once('close', stop);
+    try {
+        const result = await execSync(command, { cwd, timeout, signal: controller.signal });
+        if (!res.destroyed) res.json(result);
+    } finally {
+        res.off('close', stop);
+    }
 }));
 
 // Poll background process result
@@ -205,7 +224,17 @@ app.post('/upload-url', wrap(async (req, res) => {
 // Stream tar/gzip output through encryption directly to Blob blocks.
 app.post('/backup-upload-url', wrap(async (req, res) => {
     const { archiveUrl, metadata, encryption } = req.body;
-    res.json(await uploadStreamingBackupToUrl(archiveUrl, metadata, encryption));
+    const controller = new AbortController();
+    const disconnected = () => { if (!res.writableEnded) controller.abort(new Error('Checkpoint client disconnected')); };
+    req.once('aborted', disconnected);
+    res.once('close', disconnected);
+    try {
+        const result = await uploadStreamingBackupToUrl(archiveUrl, metadata, encryption, { signal: controller.signal });
+        if (!res.destroyed) res.json(result);
+    } finally {
+        req.off('aborted', disconnected);
+        res.off('close', disconnected);
+    }
 }));
 
 // Reset workspace
@@ -214,7 +243,7 @@ app.post('/reset', wrap(async (req, res) => {
 }));
 
 // Stream-download a file from the container
-app.get('/download', wrap(async (req, res) => {
+app.get('/download', fileTransferLimiter, wrap(async (req, res) => {
     const filePath = req.query.path;
     if (!filePath || typeof filePath !== 'string') {
         return res.status(400).json({ error: 'path query parameter is required' });
@@ -240,7 +269,7 @@ app.get('/download', wrap(async (req, res) => {
 }));
 
 // Stream-upload a file into the container
-app.post('/upload', wrap(async (req, res) => {
+app.post('/upload', fileTransferLimiter, wrap(async (req, res) => {
     const filePath = req.query.path;
     if (!filePath || typeof filePath !== 'string') {
         return res.status(400).json({ error: 'path query parameter is required' });

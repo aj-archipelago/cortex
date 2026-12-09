@@ -4,7 +4,7 @@
 import pubsub from '../pubsub.js';
 import { v4 as uuidv4 } from 'uuid';
 import logger from '../../lib/logger.js';
-import { markWeeklyCostUpstreamRejected } from './weeklyCostMiddleware.js';
+import { nativePassthrough, nativeRequestHeaders } from './nativePassthrough.js';
 import { processRestRequest } from './processRestRequest.js';
 import {
     startSSEStream,
@@ -14,12 +14,10 @@ import {
     extractResponseData,
     normalizeUsage,
     parseToolCalls,
-    setupPassthroughStreaming,
     logTokenUsage,
 } from './restUtils.js';
-import { modelEndpoints, selectEndpoint, axios, buildLimiterScheduleOptions } from '../../lib/requestExecutor.js';
+import { modelEndpoints, selectEndpoint } from '../../lib/requestExecutor.js';
 import { config } from '../../config.js';
-import { createParser } from 'eventsource-parser';
 
 // Claude model types that support native passthrough
 const CLAUDE_MODEL_TYPES = ['CLAUDE-3-VERTEX', 'CLAUDE-4-VERTEX', 'CLAUDE-ANTHROPIC'];
@@ -247,7 +245,7 @@ const processIncomingAnthropicStream = (requestId, req, res, pathway, modelName)
 
     const sendEvent = (event, data) => {
         if (res.writableEnded) return;
-        logger.debug(`Anthropic SSE sending event=${event}: ${JSON.stringify(data)}`);
+        logger.debug(`Anthropic SSE sending event=${event}`);
         res.write(`event: ${event}\n`);
         res.write(`data: ${JSON.stringify(data)}\n\n`);
     };
@@ -566,10 +564,7 @@ const handleClaudePassthrough = async (req, res, pathwayModelName) => {
 
     // Build URL and configure request based on model type
     let url = endpoint.url;
-    const headers = {
-        'Content-Type': 'application/json',
-        ...endpoint.headers
-    };
+    const headers = nativeRequestHeaders(req, endpoint.headers, { 'anthropic-version': '2023-06-01' });
 
     if (isVertex) {
         // Vertex AI: anthropic_version in body, model in URL, GCP auth
@@ -594,150 +589,29 @@ const handleClaudePassthrough = async (req, res, pathwayModelName) => {
 
         url += isStreaming ? ':streamRawPredict?alt=sse' : ':rawPredict';
 
-        const gcpAuthTokenHelper = config.get('gcpAuthTokenHelper');
-        if (gcpAuthTokenHelper) {
-            const authToken = await gcpAuthTokenHelper.getAccessToken();
-            headers['Authorization'] = `Bearer ${authToken}`;
-        }
     } else {
         // Direct Anthropic API: model in body, anthropic-version header
         const modelName = getClaudeModelName(model, endpoint);
         if (modelName) {
             requestBody.model = modelName;
         }
-        headers['anthropic-version'] = '2023-06-01';
     }
 
     logger.info(`[${requestId}] Claude passthrough: ${model.type} ${isStreaming ? 'streaming' : 'non-streaming'}`);
 
-    const abortController = new AbortController();
-
-    try {
-        // Rate limit via endpoint limiter
-        const response = await endpoint.limiter.schedule(buildLimiterScheduleOptions(requestId), async () => {
-            req.weeklyCostUpstreamStarted = true;
-            return axios({
-                method: 'POST',
-                url,
-                headers,
-                data: requestBody,
-                responseType: isStreaming ? 'stream' : 'json',
-                timeout: 600000, // 10 minute timeout for long responses
-                signal: abortController.signal
-            });
-        });
-
-        if (!isStreaming) {
-            // Non-streaming: just return the response
-            logTokenUsage({
-                req,
-                usage: response.data?.usage,
-                model: response.data?.model || requestBody.model || model.name,
-                route: req.path,
-                requestId
-            });
-            res.json(response.data);
-            return;
-        }
-
-        // Streaming: pipe SSE directly to client
-        startSSEStream(res);
-
-        const incomingMessage = response.data;
-
-        // Set up SSE parser to forward events
-        // Track usage from message_delta events (Claude sends output_tokens there)
-        let accumulatedUsage = null;
-        let usageLogged = false;
-        const onParse = (event) => {
-            if (event.type === 'event') {
-                if (!usageLogged && event.data) {
-                    try {
-                        const parsed = JSON.parse(event.data);
-                        const eventType = parsed?.type;
-
-                        // Claude sends usage in message_delta (output_tokens) and message_start (input_tokens)
-                        if (eventType === 'message_start' && parsed.message?.usage) {
-                            // message_start contains input_tokens
-                            accumulatedUsage = { ...parsed.message.usage };
-                        } else if (eventType === 'message_delta' && parsed.usage) {
-                            // message_delta contains output_tokens when stop_reason is present
-                            accumulatedUsage = { ...accumulatedUsage, ...parsed.usage };
-                        }
-
-                        // Log on terminal events
-                        if (
-                            eventType === 'message_stop' ||
-                            eventType === 'response.completed' ||
-                            eventType === 'response.incomplete' ||
-                            eventType === 'response.done' ||
-                            eventType === 'response.failed' ||
-                            eventType === 'response.cancelled'
-                        ) {
-                            // Use accumulated usage from prior events, or fall back to inline usage
-                            const usage = accumulatedUsage || parsed.message?.usage || parsed.response?.usage || parsed.usage;
-                            logTokenUsage({
-                                req,
-                                usage,
-                                model: parsed.message?.model || parsed.response?.model || requestBody.model || model.name,
-                                route: req.path,
-                                requestId
-                            });
-                            usageLogged = Boolean(req._cortexUsageLogged);
-                        }
-                    } catch {
-                        // ignore non-JSON events
-                    }
-                }
-                // Forward the raw SSE event directly - no conversion needed!
-                if (!res.writableEnded) {
-                    res.write(`event: ${event.event || 'message'}\n`);
-                    res.write(`data: ${event.data}\n\n`);
-                }
+    await nativePassthrough({
+        req, res, endpoint, requestId, modelName: requestBody.model || model.name, modelType: model.type,
+        protocol: 'messages',
+        prepareRequest: async () => {
+            // Resolve provider auth after cancellation handling is installed and
+            // the limiter admits this request.
+            if (isVertex) {
+                const helper = config.get('gcpAuthTokenHelper');
+                if (helper) headers.authorization = `Bearer ${await helper.getAccessToken()}`;
             }
-        };
-
-        const sseParser = createParser(onParse);
-
-        setupPassthroughStreaming({
-            req,
-            res,
-            incomingMessage,
-            sseParser,
-            abortController,
-            requestId,
-            logPrefix: 'Claude passthrough'
-        });
-
-    } catch (error) {
-        markWeeklyCostUpstreamRejected(req, error);
-        const status = error.response?.status || 500;
-        // Safely extract error data - avoid circular references from axios response objects
-        let errorData;
-        if (error.response?.data && typeof error.response.data === 'object') {
-            // Only extract safe, serializable fields
-            errorData = {
-                type: error.response.data.type || 'error',
-                message: error.response.data.error?.message || error.response.data.message || error.message
-            };
-        } else {
-            errorData = { type: 'error', message: error.message };
-        }
-
-        logger.error(`[${requestId}] Claude passthrough error: ${status} ${errorData.message}`);
-
-        if (isStreaming && !res.headersSent) {
-            startSSEStream(res);
-            res.write(`event: error\n`);
-            res.write(`data: ${JSON.stringify({ type: "error", error: errorData })}\n\n`);
-            res.end();
-        } else if (!res.headersSent) {
-            res.status(status).json({
-                type: "error",
-                error: errorData
-            });
-        }
-    }
+            return { url, headers, data: requestBody };
+        },
+    });
 };
 
 function registerAnthropicMessagesRoute(app, pathways, openAIChatModels, openAICompletionModels, server) {

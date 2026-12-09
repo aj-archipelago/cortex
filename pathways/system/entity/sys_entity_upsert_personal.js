@@ -1,4 +1,7 @@
-// Ensures a personal entity exists for a user.
+import { requireExecutionIdentity } from '../../../lib/assistantExecution.js';
+// sys_entity_upsert_personal.js
+// Ensures a personal entity exists for a user, creating it from the default
+// entity if needed. This pathway does not rename existing entities.
 
 import { getEntityStore } from '../../../lib/MongoEntityStore.js';
 import { loadEntityConfig } from './tools/shared/sys_entity_tools.js';
@@ -19,6 +22,7 @@ export default {
         }
 
         try {
+            requireExecutionIdentity(userId);
             const entityStore = getEntityStore();
             const defaultEntity = await loadEntityConfig(null);
 

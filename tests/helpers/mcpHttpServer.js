@@ -2,13 +2,17 @@ import http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // A real HTTP/SSE peer for lifecycle tests; no provider credentials or model calls.
-export async function createMcpHttpServer({ hangInitialize = false, hangListTools = false } = {}) {
+export async function createMcpHttpServer({ hangInitialize = false, hangListTools = false, requireAuth = false } = {}) {
     const streams = new Set();
     const requests = [];
     const sockets = new Set();
     let streamOpens = 0;
     let initializeClosed = false;
     const server = http.createServer(async (req, res) => {
+        if (requireAuth && !req.headers.authorization) {
+            res.writeHead(401).end('Unauthenticated');
+            return;
+        }
         if (req.method === 'GET') {
             streamOpens++;
             streams.add(res);

@@ -1,5 +1,6 @@
 import test from 'ava';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { Readable } from 'node:stream';
 import { createWeeklyCostMiddleware } from '../../../server/rest/weeklyCostMiddleware.js';
 
 import { config } from '../../../config.js';
@@ -31,7 +32,8 @@ for (const [route, type, register] of [
                 let upstreamCalls = 0;
                 axios.defaults.adapter = async () => {
                     upstreamCalls++;
-                    throw Object.assign(new Error('Provider rejected request'), { response: { status, data: { error: { message: 'Rejected' } } } });
+                    return { status, headers: { 'content-type': 'application/json' },
+                        data: Readable.from([Buffer.from('{"error":{"message":"Rejected"}}')]) };
                 };
                 const records = [];
                 const req = { path: route, body: { model: modelName, input: 'hello', messages: [{ role: 'user', content: 'hello' }], previous_response_id: 'invalid-id', stream } };
@@ -43,11 +45,15 @@ for (const [route, type, register] of [
                     json(body) { this.end(JSON.stringify(body)); return this; },
                 });
                 await createWeeklyCostMiddleware({ admit: async () => ({}), record: async (_req, usage) => { records.push(usage); } })(req, res, () => {});
+                const finished = once(res, 'finish');
                 await handlers[route](req, res);
+                await finished;
+                await req.cortexUsageObservation;
                 res.emit('close');
                 t.is(upstreamCalls, 1);
                 t.true(req.weeklyCostUpstreamStarted);
                 t.is(records.length, 0, `${status}, stream=${stream}`);
+                t.is(res.statusCode, status);
             }
         }
     });

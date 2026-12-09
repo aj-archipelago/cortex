@@ -49,14 +49,18 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 // Process a single chunk with streaming and progress tracking
-async function processChunk(inputPath, outputFileName, start, duration) {
+export async function processChunk(inputPath, outputFileName, start, duration) {
   return new Promise((resolve, reject) => {
     const command = ffmpeg(inputPath)
       .seekInput(start)
       .duration(duration)
       .format("mp3")
+      .noVideo()
       .audioCodec("libmp3lame")
       .audioBitrate(128)
+      // The MP3 muxer cannot backpatch copied ID3 metadata on a pipe.
+      // With tags disabled, an empty output means ffmpeg emitted no audio frames.
+      .outputOptions("-map_metadata", "-1", "-id3v2_version", "0")
       .on("start", () => {
         console.log(`Processing chunk: ${start}s -> ${start + duration}s`);
       })
@@ -73,14 +77,15 @@ async function processChunk(inputPath, outputFileName, start, duration) {
       })
       .on("end", () => {
         console.log(`Chunk complete: ${outputFileName}`);
-        resolve(outputFileName);
+        // ffmpeg completion precedes destination flush under backpressure.
+        // The pipeline completion below owns the success receipt.
       });
 
     // Use pipeline for better error handling and backpressure
     pipeline(
       command,
       fs.createWriteStream(outputFileName, { highWaterMark: 4 * 1024 * 1024 }), // 4MB chunks
-    ).catch(reject);
+    ).then(() => resolve(outputFileName), reject);
   });
 }
 
@@ -136,6 +141,34 @@ async function downloadFile(url, outputPath) {
   }
 }
 
+// Streamed recordings can have audio packets but no duration in their header.
+// Copy packets to the null muxer to measure the timeline without re-encoding.
+async function audioDuration(inputPath, metadata) {
+  const containerSeconds = Number(metadata?.format?.duration);
+  if (Number.isFinite(containerSeconds) && containerSeconds > 0) return containerSeconds;
+
+  let seconds = 0;
+  await new Promise((resolve, reject) => {
+    ffmpeg(inputPath)
+      .noVideo()
+      .audioCodec("copy")
+      .format("null")
+      .outputOptions("-nostats", "-progress", "pipe:2")
+      .output(os.devNull)
+      .on("stderr", (line) => {
+        const match = /^out_time_us=(\d+)$/.exec(line);
+        if (match) seconds = Number(match[1]) / 1e6;
+      })
+      .on("error", reject)
+      .on("end", resolve)
+      .run();
+  });
+  if (Number.isFinite(seconds) && seconds > 0) return seconds;
+  throw Object.assign(new Error("Could not determine the audio duration for transcription."), {
+    code: "INVALID_MEDIA_DURATION",
+  });
+}
+
 async function splitMediaFile(
   inputPath,
   chunkDurationInSeconds = 500,
@@ -182,15 +215,23 @@ async function splitMediaFile(
 
     console.log("Probing file:", inputPath);
     const metadata = await ffmpegProbe(inputPath);
-    if (!metadata?.format?.duration) {
-      throw new Error("Invalid media file or unable to determine duration");
+    if (Array.isArray(metadata.streams) && !metadata.streams.some(stream => stream.codec_type === "audio")) {
+      throw Object.assign(new Error("This media file has no audio track to transcribe."), { code: "NO_AUDIO_TRACK" });
     }
 
-    const duration = metadata.format.duration;
+    if (!Number.isFinite(chunkDurationInSeconds) || chunkDurationInSeconds <= 0) {
+      throw new Error("Chunk duration must be a positive number");
+    }
+    const duration = await audioDuration(inputPath, metadata);
     const numChunks = Math.max(
       1,
       Math.ceil((duration - 1) / chunkDurationInSeconds),
     );
+    if (numChunks > 0xffffffff) {
+      throw Object.assign(new Error("The media duration exceeds the supported transcription range."), {
+        code: "INVALID_MEDIA_DURATION",
+      });
+    }
     const overlapSeconds = Math.max(
       0,
       Math.min(Number(chunkOverlapSeconds) || 0, chunkDurationInSeconds / 2),
@@ -225,10 +266,10 @@ async function splitMediaFile(
           0,
           idealOffset - (chunkIndex > 0 ? overlapSeconds : 0),
         );
-        const chunkEnd = Math.min(
-          duration,
-          (chunkIndex + 1) * chunkDurationInSeconds,
-        );
+        // The count folds a tail of up to one second into the last chunk.
+        const chunkEnd = chunkIndex === numChunks - 1
+          ? duration
+          : (chunkIndex + 1) * chunkDurationInSeconds;
         const chunkLength = Math.max(0.1, chunkEnd - offset);
 
         chunkBatch.push(
@@ -238,7 +279,9 @@ async function splitMediaFile(
             offset,
             chunkLength,
           )
-            .then((result) => {
+            .then(async (result) => {
+              // A video's timeline can extend beyond its last audio packet.
+              if ((await fs.promises.stat(result)).size === 0) return;
               chunkResults[chunkIndex] = result; // Store in correct position
               chunkOffsets[chunkIndex] = offset; // Store offset in correct position
               console.log(`Completed chunk ${chunkIndex + 1}/${numChunks}`);
@@ -280,6 +323,13 @@ async function splitMediaFile(
       } catch (cleanupErr) {
         console.error("Error during cleanup:", cleanupErr);
       }
+    }
+    if (err.code === "NO_AUDIO_TRACK" || err.code === "INVALID_MEDIA_DURATION") throw err;
+    if (/^ff(?:mpeg|probe) exited with code /.test(err.message) &&
+        /: Invalid data found when processing input\s*$/m.test(err.message)) {
+      throw Object.assign(new Error("Error processing media file: The recording contains invalid media data."), {
+        code: "INVALID_MEDIA",
+      });
     }
     console.error("Error in splitMediaFile:", err);
     throw new Error(`Error processing media file: ${err.message}`);

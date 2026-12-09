@@ -25,6 +25,22 @@ function createPlugin() {
   return new VeoVideoPlugin(pathway, model);
 }
 
+test("Veo rejects incompatible extension inputs before starting a provider operation", (t) => {
+  for (const model of ['veo-3.1-generate', 'veo-3.1-fast-generate', 'veo-3.1-lite-generate']) {
+    for (const input of [
+      { image: { gcsUri: 'gs://bucket/start.png' } },
+      { lastFrame: { gcsUri: 'gs://bucket/end.png' } },
+      { referenceImages: [{ image: { gcsUri: 'gs://bucket/asset.png' } }] },
+    ]) {
+      const error = t.throws(() => createPlugin().getRequestParameters('extend', {
+        model, video: { gcsUri: 'gs://bucket/base.mp4' }, ...input,
+      }, { prompt: '{{text}}' }));
+      t.is(error.code, 'VEO_INCOMPATIBLE_INPUTS');
+      t.is(error.status, 400);
+    }
+  }
+});
+
 test("VeoVideoPlugin forwards start frame, end frame, and reference images", (t) => {
   const plugin = createPlugin();
 

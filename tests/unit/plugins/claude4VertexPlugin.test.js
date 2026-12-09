@@ -5,14 +5,13 @@ import { config } from '../../../config.js';
 import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
+import sharp from 'sharp';
 
 const originalAxiosHead = axios.head;
 const originalAxiosGet = axios.get;
-const sampleJpegBuffer = Buffer.concat([
-  Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
-  Buffer.alloc(256, 0),
-  Buffer.from([0xff, 0xd9]),
-]);
+const sampleJpegBuffer = await sharp({
+  create: { width: 2, height: 2, channels: 3, background: { r: 255, g: 0, b: 0 } },
+}).jpeg().toBuffer();
 const samplePdfBuffer = Buffer.concat([
   Buffer.from('%PDF-1.4\n'),
   Buffer.alloc(256, 65),

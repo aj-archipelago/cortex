@@ -147,7 +147,8 @@ test.serial('nested streaming model request registers abort hook on root request
         t.truthy(error);
         t.is(error.name, 'CanceledError');
         t.true(capturedSignal.aborted);
-        t.true(requestState[rootRequestId].canceled);
+        t.is(requestState[rootRequestId], undefined);
+        t.is(requestState[childRequestId], undefined);
     } finally {
         axios.post = originalPost;
         delete requestState[rootRequestId];
@@ -264,8 +265,7 @@ test.serial('cancelRequest destroys active provider stream', async (t) => {
 
         t.true(previousAbortCalled);
         t.true(stream.destroyed);
-        t.true(requestState[requestId].canceled);
-        t.is(requestState[requestId].abortRequest, undefined);
+        t.is(requestState[requestId], undefined);
     } finally {
         delete requestState[requestId];
     }
@@ -360,7 +360,7 @@ test.serial('handleStream resolves and destroys stream after terminal progress e
 
         t.true(stream.destroyed);
         t.true(result.success);
-        t.is(requestState[requestId].abortRequest, undefined);
+        t.is(requestState[requestId], undefined);
     } finally {
         delete requestState[requestId];
     }

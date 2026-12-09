@@ -1,2 +1,1 @@
-azure-functions
-markitdown[all]>=0.1.0
+-r requirements.lock

@@ -1,27 +1,29 @@
+import { readDataUrlHeader } from '../../lib/dataUrlHeader.js';
+import { resolveReasoningEffort } from '../../lib/reasoningEffort.js';
 import Claude3VertexPlugin, {
   sanitizeToolUseSequences,
 } from "./claude3VertexPlugin.js";
 import logger from "../../lib/logger.js";
 import axios from "axios";
 import { sanitizeBase64 } from "../../lib/util.js";
+import {
+  CLAUDE_MAX_IMAGE_BYTES,
+  prepareClaudeImage,
+  unavailableClaudeImage,
+} from "../../lib/claudeImageInput.js";
 
-// Claude 4 default maximum file size limit (30MB) for both images and PDFs
+// Documents and image inputs have different provider limits.
 const CLAUDE4_DEFAULT_MAX_FILE_SIZE = 30 * 1024 * 1024; // 30MB
 
 // Helper function to detect file type from URL or content
 function detectFileType(url, contentType) {
-  const lowerUrl = url.toLowerCase();
-
-  // Check for data URLs first and extract media type
-  if (lowerUrl.startsWith("data:")) {
-    const match = lowerUrl.match(/data:([^;,]+)/);
-    if (match) {
-      const mediaType = match[1];
-      if (mediaType.includes("pdf")) return "pdf";
-      if (mediaType.includes("text") || mediaType.includes("markdown"))
-        return "text";
-    }
+  const header = readDataUrlHeader(url);
+  if (header) {
+    if (header.mediaType.includes("pdf")) return "pdf";
+    if (header.mediaType.includes("text") || header.mediaType.includes("markdown")) return "text";
+    return null;
   }
+  const lowerUrl = url.toLowerCase();
 
   // Check URL extension - extract path before query string/fragment and check if it ends with extension
   // Remove query string and fragment for more accurate extension detection
@@ -45,20 +47,14 @@ function detectFileType(url, contentType) {
 
 // Fetch image and convert to base64 data URL (copy from parent)
 async function fetchImageAsDataURL(imageUrl) {
-  try {
-    const dataResponse = await axios.get(imageUrl, {
-      timeout: 30000,
-      responseType: "arraybuffer",
-      maxRedirects: 5,
-    });
-
-    const contentType = dataResponse.headers["content-type"];
-    const base64Image = Buffer.from(dataResponse.data).toString("base64");
-    return `data:${contentType};base64,${base64Image}`;
-  } catch (e) {
-    logger.error(`Failed to fetch image: ${imageUrl}. ${e}`);
-    throw e;
-  }
+  const dataResponse = await axios.get(imageUrl, {
+    timeout: 30000,
+    responseType: "arraybuffer",
+    maxRedirects: 5,
+  });
+  const contentType = dataResponse.headers["content-type"];
+  const base64Image = Buffer.from(dataResponse.data).toString("base64");
+  return `data:${contentType};base64,${base64Image}`;
 }
 
 // Fetch file and convert to base64
@@ -157,8 +153,36 @@ async function convertContentItemClaude4(item, maxImageSize, plugin) {
             return {
               type: "tool_result",
               tool_use_id: item.tool_use_id,
-              content: item.content,
+              content: Array.isArray(item.content)
+                ? (
+                    await Promise.all(
+                      item.content.map((part) =>
+                        convertContentItemClaude4(part, maxImageSize, plugin),
+                      ),
+                    )
+                  ).filter(Boolean)
+                : item.content,
             };
+
+          case "image":
+            if (item.source?.type === "base64") {
+              try {
+                return await prepareClaudeImage(
+                  `data:${item.source.media_type};base64,${item.source.data}`,
+                  maxImageSize,
+                );
+              } catch (error) {
+                logger.warn(`Unable to prepare Claude image: ${error.message}`);
+                return unavailableClaudeImage();
+              }
+            }
+            if (item.source?.url)
+              return convertContentItemClaude4(
+                { type: "image_url", url: item.source.url },
+                maxImageSize,
+                plugin,
+              );
+            return unavailableClaudeImage();
 
           // Pass through server-side tool blocks unchanged
           case "server_tool_use":
@@ -203,9 +227,9 @@ async function convertContentItemClaude4(item, maxImageSize, plugin) {
                 const base64Pdf = pdfData.split(",")[1];
                 const pdfSize = Buffer.from(base64Pdf, "base64").length;
 
-                if (pdfSize > maxImageSize) {
+                if (pdfSize > plugin.getModelMaxDocumentSize()) {
                   logger.warn(
-                    `PDF size ${pdfSize} bytes exceeds maximum allowed size ${maxImageSize} - skipping PDF content.`,
+                    `PDF size ${pdfSize} bytes exceeds maximum allowed size ${plugin.getModelMaxDocumentSize()} - skipping PDF content.`,
                   );
                   return null;
                 }
@@ -243,6 +267,7 @@ async function convertContentItemClaude4(item, maxImageSize, plugin) {
             }
 
             // Only validate and handle as image if not a document
+            let imageStage = "validate";
             try {
               // If the plugin supports image URLs and this is an HTTP/HTTPS URL,
               // pass it directly to Claude (server-side fetch) — avoids base64 overhead
@@ -261,6 +286,7 @@ async function convertContentItemClaude4(item, maxImageSize, plugin) {
                 return null;
               }
 
+              imageStage = "download";
               const urlData = imageUrl.startsWith("data:")
                 ? imageUrl
                 : await fetchImageAsDataURL(imageUrl);
@@ -268,31 +294,16 @@ async function convertContentItemClaude4(item, maxImageSize, plugin) {
                 return null;
               }
 
-              const base64Image = urlData.split(",")[1];
-              const base64Size = Buffer.from(base64Image, "base64").length;
-
-              if (base64Size > maxImageSize) {
-                logger.warn(
-                  `Image size ${base64Size} bytes exceeds maximum allowed size ${maxImageSize} - skipping image content.`,
-                );
-                return null;
-              }
-
-              const [, mimeType = "image/jpeg"] =
-                urlData.match(/data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+).*,.*/) ||
-                [];
-
-              return {
-                type: "image",
-                source: {
-                  type: "base64",
-                  media_type: mimeType,
-                  data: base64Image,
-                },
-              };
+              imageStage = "prepare";
+              return await prepareClaudeImage(urlData, maxImageSize);
             } catch (error) {
-              logger.error(`Failed to process image: ${error.message}`);
-              return null;
+              logger.error(JSON.stringify({
+                event: "claude_image_preparation_failed",
+                stage: imageStage,
+                source: imageUrl.startsWith("data:") ? "inline" : "remote",
+                errorType: error.name,
+              }));
+              return unavailableClaudeImage();
             }
 
           case "document":
@@ -320,9 +331,9 @@ async function convertContentItemClaude4(item, maxImageSize, plugin) {
                 const base64Pdf = pdfData.split(",")[1];
                 const pdfSize = Buffer.from(base64Pdf, "base64").length;
 
-                if (pdfSize > maxImageSize) {
+                if (pdfSize > plugin.getModelMaxDocumentSize()) {
                   logger.warn(
-                    `PDF size ${pdfSize} bytes exceeds maximum allowed size ${maxImageSize} - skipping PDF content.`,
+                    `PDF size ${pdfSize} bytes exceeds maximum allowed size ${plugin.getModelMaxDocumentSize()} - skipping PDF content.`,
                   );
                   return null;
                 }
@@ -357,9 +368,9 @@ async function convertContentItemClaude4(item, maxImageSize, plugin) {
               if (mediaType.includes("pdf")) {
                 const pdfSize = Buffer.from(documentData, "base64").length;
 
-                if (pdfSize > maxImageSize) {
+                if (pdfSize > plugin.getModelMaxDocumentSize()) {
                   logger.warn(
-                    `PDF size ${pdfSize} bytes exceeds maximum allowed size ${maxImageSize} - skipping PDF content.`,
+                    `PDF size ${pdfSize} bytes exceeds maximum allowed size ${plugin.getModelMaxDocumentSize()} - skipping PDF content.`,
                   );
                   return null;
                 }
@@ -436,11 +447,19 @@ class Claude4VertexPlugin extends Claude3VertexPlugin {
     return this.model.supportsImageUrls ?? false;
   }
 
-  // Override to use 30MB default for Claude 4 (instead of 20MB)
   getModelMaxImageSize() {
-    return (
+    return Math.min(
       this.promptParameters.maxImageSize ??
-      this.model.maxImageSize ??
+        this.model.maxImageSize ??
+        CLAUDE_MAX_IMAGE_BYTES,
+      CLAUDE_MAX_IMAGE_BYTES,
+    );
+  }
+
+  getModelMaxDocumentSize() {
+    return (
+      this.promptParameters.maxDocumentSize ??
+      this.model.maxDocumentSize ??
       CLAUDE4_DEFAULT_MAX_FILE_SIZE
     );
   }
@@ -612,14 +631,17 @@ class Claude4VertexPlugin extends Claude3VertexPlugin {
         ? Math.floor(thinkingBudgetTokensNumber)
         : null;
 
-    const reasoningEffortRaw = normalizeOptionalString(
+    const requestedReasoningEffort = normalizeOptionalString(
       parameters.reasoningEffort ?? incomingOutputConfig?.effort,
     );
+    const reasoningEffortRaw = requestedReasoningEffort &&
+      (this.model.budgetTokensMap || this.model.metadata?.supportedReasoningEfforts || this.model.reasoningEffortMap)
+      ? resolveReasoningEffort(this.model, requestedReasoningEffort)
+      : requestedReasoningEffort;
     const reasoningEffort =
       reasoningEffortRaw === "xhigh" ? "max" : reasoningEffortRaw;
-    const validEffort = ["low", "medium", "high", "max"].includes(
-      reasoningEffort || "",
-    )
+    const hasConfiguredEffort = this.model.budgetTokensMap || this.model.metadata?.supportedReasoningEfforts || this.model.reasoningEffortMap;
+    const validEffort = (hasConfiguredEffort ? Boolean(reasoningEffortRaw) : ["low", "medium", "high", "max"].includes(reasoningEffort || ""))
       ? reasoningEffort
       : null;
 
@@ -642,7 +664,10 @@ class Claude4VertexPlugin extends Claude3VertexPlugin {
         const budgetKey = reasoningEffortRaw; // use original (before xhigh→max mapping)
         const budgetTokens = budgetTokensMap[budgetKey];
         if (budgetTokens) {
-          requestParameters.thinking = { type: "enabled", budget_tokens: budgetTokens };
+          requestParameters.thinking = {
+            type: "enabled",
+            budget_tokens: budgetTokens,
+          };
         }
       } else if (validEffort) {
         // 4.6+ models: use output_config.effort + adaptive thinking
@@ -684,7 +709,12 @@ class Claude4VertexPlugin extends Claude3VertexPlugin {
     // Anthropic does not allow thinking when tool_choice forces a specific tool.
     // If tool_choice is set to anything other than "auto", disable thinking.
     const tc = requestParameters.tool_choice;
-    if (hasThinkingEnabled && tc && typeof tc === "object" && tc.type !== "auto") {
+    if (
+      hasThinkingEnabled &&
+      tc &&
+      typeof tc === "object" &&
+      tc.type !== "auto"
+    ) {
       requestParameters.thinking = { type: "disabled" };
       delete requestParameters.output_config;
     }

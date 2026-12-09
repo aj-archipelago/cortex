@@ -54,6 +54,9 @@ class GeminiTtsPlugin extends ModelPlugin {
   }
 
   buildSpeechConfig(parameters = {}) {
+    const voiceConfig = voiceName => this.model.speechMetadataVersion === 38
+      ? { voice: voiceName }
+      : { prebuiltVoiceConfig: { voiceName } };
     const speakerVoiceConfigs = [
       {
         speaker: parameters.speaker1Name || parameters.speaker1 || "",
@@ -70,22 +73,14 @@ class GeminiTtsPlugin extends ModelPlugin {
         multiSpeakerVoiceConfig: {
           speakerVoiceConfigs: speakerVoiceConfigs.slice(0, 2).map((speaker) => ({
             speaker: speaker.speaker,
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: speaker.voiceName,
-              },
-            },
+            voiceConfig: voiceConfig(speaker.voiceName),
           })),
         },
       };
     }
 
     return {
-      voiceConfig: {
-        prebuiltVoiceConfig: {
-          voiceName: parameters.voiceName || DEFAULT_VOICE_NAME,
-        },
-      },
+      voiceConfig: voiceConfig(parameters.voiceName || DEFAULT_VOICE_NAME),
     };
   }
 
@@ -97,15 +92,31 @@ class GeminiTtsPlugin extends ModelPlugin {
       throw new Error("Gemini TTS requires text to synthesize");
     }
 
+    let parts = [{ text: textInput }];
+    if (this.model.speechMetadataVersion === 38) {
+      const style = parameters.styleInstruction?.trim();
+      const speakers = [parameters.speaker1Name, parameters.speaker2Name].filter(Boolean);
+      const voices = [parameters.speaker1VoiceName, parameters.speaker2VoiceName].filter(Boolean);
+      if (Boolean(parameters.speaker1Name) !== Boolean(parameters.speaker1VoiceName) ||
+          Boolean(parameters.speaker2Name) !== Boolean(parameters.speaker2VoiceName) ||
+          speakers.length !== voices.length || new Set(speakers).size !== speakers.length) {
+        throw new Error("Each Gemini TTS speaker needs a distinct name and a voice");
+      }
+      if (speakers.length) {
+        parts = textInput.split(/\r?\n/).filter(line => line.trim()).map(line => {
+          const speaker = speakers.find(name => line.startsWith(`${name}:`));
+          const transcript = speaker && line.slice(speaker.length + 1).trim();
+          if (!transcript) throw new Error("Each dialogue line must start with a configured speaker name followed by a colon");
+          return { text: transcript, speechMetadata: { speaker, ...(style ? { style } : {}) } };
+        });
+      } else if (style) parts[0].speechMetadata = { style };
+    }
+
     return {
       contents: [
         {
           role: "user",
-          parts: [
-            {
-              text: textInput,
-            },
-          ],
+          parts,
         },
       ],
       generationConfig: {

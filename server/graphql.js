@@ -1,8 +1,9 @@
+import { visit } from 'graphql';
 // graphql.js
 // Setup the Apollo server and Express middleware
 
 import { ApolloServer } from '@apollo/server';
-import { expressMiddleware } from '@apollo/server/express4';
+import { expressMiddleware } from '@as-integrations/express4';
 import { ApolloServerPluginDrainHttpServer } from '@apollo/server/plugin/drainHttpServer';
 import { ApolloServerPluginLandingPageLocalDefault } from '@apollo/server/plugin/landingPage/default';
 import { makeExecutableSchema } from '@graphql-tools/schema';
@@ -28,9 +29,20 @@ import { getMessageTypeDefs } from './typeDef.js';
 import { buildRestEndpoints } from './rest.js';
 import { executeWorkspaceResolver, getExecuteWorkspaceTypeDefs } from './executeWorkspace.js';
 import { listenHttpServer } from '../lib/listenHttpServer.js';
-import crypto from 'crypto';
+import { createApiKeyMiddleware } from './apiKeyAuth.js';
 
 // Utility functions
+function canCacheOperation(context) {
+    if (context.request.http?.headers.has('x-cfh-grant') || !context.document) return false;
+    let cacheable = true;
+    visit(context.document, {
+        Field(node) {
+            if (node.name.value === 'executeWorkspace' || node.arguments?.some(arg => arg.name.value === 'publishedTaskScope')) cacheable = false;
+        }
+    });
+    return cacheable;
+}
+
 // Server plugins
 const getPlugins = (config) => {
     const plugins = [
@@ -55,23 +67,14 @@ const getPlugins = (config) => {
         // TODO: custom cache key:
         // https://www.apollographql.com/docs/apollo-server/performance/cache-backends#implementing-your-own-cache-backend
         plugins.push(responseCachePlugin({ cache,
-            shouldReadFromCache: context => !context.request.http?.headers.has('x-cfh-grant'),
-            shouldWriteToCache: context => !context.request.http?.headers.has('x-cfh-grant'),
+            shouldReadFromCache: canCacheOperation,
+            shouldWriteToCache: canCacheOperation,
         }));
         logger.info('Using Redis for GraphQL cache');
     }
 
     return { plugins, cache };
 }
-
-const hashApiKey = (apiKey) => {
-    if (!apiKey) return null;
-    try {
-        return crypto.createHash('sha256').update(String(apiKey)).digest('hex').slice(0, 12);
-    } catch {
-        return null;
-    }
-};
 
 // Type Definitions for GraphQL
 const getTypedefs = (pathways, pathwayManager) => {
@@ -95,9 +98,9 @@ const getTypedefs = (pathways, pathwayManager) => {
 
     type Mutation {
         cancelRequest(requestId: String!): Boolean
-        submitClientToolResult(requestId: String!, toolCallbackId: String!, result: String!, success: Boolean!): Boolean
-        clientToolHeartbeat(requestId: String!, toolCallbackId: String!): Boolean
-        injectAgentMessage(requestId: String!, message: String!): Boolean
+        submitClientToolResult(requestId: String!, toolCallbackId: String!, result: String!, success: Boolean!, executionId: String): Boolean
+        clientToolHeartbeat(requestId: String!, toolCallbackId: String!, executionId: String): Boolean
+        injectAgentMessage(requestId: String!, message: String!, messageId: String): Boolean
     }
 
     ${getExecuteWorkspaceTypeDefs()}
@@ -180,7 +183,7 @@ const build = async (config) => {
     // build model API endpoints and limiters
     buildModelEndpoints(config);
 
-    // OOB sampler keeps modelGroup member latency stats fresh on idle models.
+    // Collect comparable response-start measurements for routing and the chat picker.
     startModelSampler(config);
 
     // Sync the small deployment configuration; user entities are fetched on demand.
@@ -256,44 +259,7 @@ const build = async (config) => {
     // If CORTEX_API_KEY is set, we roll our own auth middleware - usually not used if you're being fronted by a proxy
     const cortexApiKeys = config.get('cortexApiKeys');
     if (cortexApiKeys && Array.isArray(cortexApiKeys)) {
-        app.use((req, res, next) => {
-            let providedApiKey = req.headers['cortex-api-key'] || req.query['cortex-api-key'];
-            if (!providedApiKey) {
-                // Support OpenAI-style Bearer token
-                providedApiKey = req.headers['authorization'];
-                providedApiKey = providedApiKey?.startsWith('Bearer ') ? providedApiKey.slice(7) : providedApiKey;
-            }
-            if (!providedApiKey) {
-                // Support Anthropic-style x-api-key header
-                providedApiKey = req.headers['x-api-key'];
-            }
-
-            if (!cortexApiKeys.includes(providedApiKey)) {
-                if (req.baseUrl === '/graphql' || req.headers['content-type'] === 'application/graphql') {
-                    res.status(401)
-                        .set('WWW-Authenticate', 'Cortex-Api-Key')
-                        .set('X-Cortex-Api-Key-Info', 'Server requires Cortex API Key')
-                        .json({
-                            errors: [
-                                {
-                                    message: 'Unauthorized',
-                                    extensions: {
-                                        code: 'UNAUTHENTICATED',
-                                    },
-                                },
-                            ],
-                        });
-                } else {
-                    res.status(401)
-                        .set('WWW-Authenticate', 'Cortex-Api-Key')
-                        .set('X-Cortex-Api-Key-Info', 'Server requires Cortex API Key')
-                        .send('Unauthorized');
-                }
-            } else {
-                req.cortexApiKeyId = hashApiKey(providedApiKey);
-                next();
-            }
-        });
+        app.use(createApiKeyMiddleware(cortexApiKeys));
     }
 
     // Parse the body for REST endpoints

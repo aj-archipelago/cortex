@@ -1,3 +1,5 @@
+import { executeSearchRequest } from '../../lib/searchCacheRuntime.js';
+import { hasAssistantMemory } from '../../lib/agentPromptCache.js';
 // ModelPlugin.js
 import HandleBars from '../../lib/handleBars.js';
 import { executeRequest } from '../../lib/requestExecutor.js';
@@ -8,8 +10,8 @@ import { config } from '../../config.js';
 import axios from 'axios';
 import { extractValueFromTypeSpec } from '../typeDef.js';
 import latencyTrace from '../../lib/latencyTrace.js';
+import { readDataUrlHeader } from '../../lib/dataUrlHeader.js';
 import { getSignedUrlTiming, isSignedUrlFresh, IMAGE_URL_EXPIRY_MARGIN_MS } from '../../lib/signedUrlExpiry.js';
-import { executeSearchRequest } from '../../lib/searchCacheRuntime.js';
 
 const DEFAULT_MAX_TOKENS = 4096;
 const DEFAULT_MAX_RETURN_TOKENS = 256;
@@ -45,8 +47,8 @@ class ModelPlugin {
 
     async validateImageUrl(url) {
         if (url.startsWith('data:')) {
-            const [, mimeType = ""] = url.match(/data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+).*,.*/) || [];
-            return this.allowedMIMETypes.includes(mimeType);
+            const header = readDataUrlHeader(url);
+            return Boolean(header && this.allowedMIMETypes.includes(header.mediaType));
         }
 
         const timing = getSignedUrlTiming(url);
@@ -141,7 +143,7 @@ class ModelPlugin {
             const newContent = [];
             let contentTokensUsed = 0;
             let truncationAdded = false;
-
+            
             for (let item of content) {
                 // Convert string items to text objects
                 if (typeof item === 'string') {
@@ -152,7 +154,7 @@ class ModelPlugin {
                 if (item.type === 'text') {
                     if (contentTokensUsed < maxTokens) {
                         const remainingTokens = maxTokens - contentTokensUsed;
-
+                        
                         if (this.safeGetEncodedLength(item.text) <= remainingTokens) {
                             // Text fits completely
                             newContent.push(item);
@@ -166,7 +168,7 @@ class ModelPlugin {
                             break;
                         }
                     }
-                }
+                } 
                 // Handle image items - prioritize them but account for their token usage
                 else if (item.type === 'image_url') {
                     const imageTokens = 100; // Estimated token count for images
@@ -180,13 +182,13 @@ class ModelPlugin {
                     newContent.push(item);
                 }
             }
-
+            
             // Add truncation marker if needed and not already added
             if (content.length > newContent.length && !truncationAdded) {
                 newContent.push({ type: 'text', text: truncationMarker });
                 contentTokensUsed += truncationMarkerTokenLength;
             }
-
+            
             return { content: newContent, tokensUsed: contentTokensUsed };
         };
 
@@ -197,15 +199,15 @@ class ModelPlugin {
                 availableTokens,
                 maxPerMessageTokens - message.roleTokens - messageOverhead
             );
-
+            
             const messageToAdd = { ...message };
             delete messageToAdd.tokenLength;
             delete messageToAdd.roleTokens;
             delete messageToAdd.contentTokens;
             // Keep originalIndex for sorting later
-
+            
             let contentTokensUsed = 0;
-
+            
             // Handle extreme constraints (zero or negative token availability)
             if (maxContentTokens <= 0) {
                 // For extreme constraints, just add truncation marker or empty content
@@ -216,31 +218,31 @@ class ModelPlugin {
                     messageToAdd.content = [{ type: 'text', text: truncationMarker }];
                     contentTokensUsed = truncationMarkerTokenLength;
                 }
-
+                
                 const totalTokensUsed = message.roleTokens + contentTokensUsed + messageOverhead;
                 return { message: messageToAdd, tokensUsed: totalTokensUsed };
             }
-
+            
             // Truncate text content
             if (typeof message.content === 'string') {
                 // Leave room for truncation marker if needed
                 const contentSpace = Math.max(0, maxContentTokens);
                 messageToAdd.content = truncateTextContent(message.content, contentSpace);
                 contentTokensUsed = this.safeGetEncodedLength(messageToAdd.content);
-            }
+            } 
             // Handle multimodal content
             else if (Array.isArray(message.content)) {
                 const result = truncateMultimodalContent(message.content, maxContentTokens);
                 messageToAdd.content = result.content;
                 contentTokensUsed = result.tokensUsed;
-
+                
                 // Skip message if no content after truncation
                 if (result.content.length === 0) {
                     messageToAdd.content = [{ type: 'text', text: truncationMarker }];
                     contentTokensUsed = truncationMarkerTokenLength;
                 }
             }
-
+            
             const totalTokensUsed = message.roleTokens + contentTokensUsed + messageOverhead;
             return { message: messageToAdd, tokensUsed: totalTokensUsed };
         };
@@ -252,7 +254,7 @@ class ModelPlugin {
         if (!targetTokenLength) {
             targetTokenLength = this.getModelMaxPromptTokens();
         }
-
+        
         // First check if all messages already fit within the target length
         const initialTokenCount = this.countMessagesTokens(messages);
         if (initialTokenCount <= targetTokenLength && maxMessageTokenLength === Infinity) {
@@ -263,7 +265,7 @@ class ModelPlugin {
         const safetyMarginPercent = targetTokenLength > 1000 ? 0.05 : 0.02; // 5% or 2% for small targets
         const safetyMarginMinimum = Math.min(20, Math.floor(targetTokenLength * 0.01)); // At most 1% for minimum
         const safetyMargin = Math.max(safetyMarginMinimum, Math.round(targetTokenLength * safetyMarginPercent));
-
+        
         // Adjust targetTokenLength to account for overheads and safety margin
         const effectiveTargetLength = Math.max(0, targetTokenLength - conversationOverhead - safetyMargin);
 
@@ -274,7 +276,7 @@ class ModelPlugin {
 
             // Count tokens for content
             const tokenLength = this.countMessagesTokens([message]);
-
+            
             return {
                 ...message,
                 roleTokens: roleTokens,
@@ -306,22 +308,22 @@ class ModelPlugin {
         for (const message of prioritizedMessages) {
             // Calculate how many tokens we have available
             const remainingTokens = effectiveTargetLength - usedTokens;
-
+            
             // If we have very few tokens left, skip this message
-            const minimumUsableTokens = 10;
+            const minimumUsableTokens = 10; 
             if (remainingTokens < minimumUsableTokens) break;
-
+            
             const { message: truncatedMessage, tokensUsed } = truncateMessageContent(
-                message,
-                remainingTokens,
+                message, 
+                remainingTokens, 
                 maxMessageTokenLength
             );
-
+            
             if (truncatedMessage) {
                 result.push(truncatedMessage);
                 usedTokens += tokensUsed;
             }
-
+            
             // If we're close to target token length, stop processing more messages
             const cutoffThreshold = Math.min(20, Math.floor(effectiveTargetLength * 0.01));
             if (effectiveTargetLength - usedTokens < cutoffThreshold) break;
@@ -332,31 +334,31 @@ class ModelPlugin {
             // Force at least one message (highest priority) to fit
             const highestPriorityMessage = prioritizedMessages[0];
             const availableForContent = effectiveTargetLength - highestPriorityMessage.roleTokens - messageOverhead;
-
+            
             if (availableForContent > truncationMarkerTokenLength) {
                 const { message: truncatedMessage } = truncateMessageContent(
                     highestPriorityMessage,
                     availableForContent,
                     Infinity // No per-message limit in this case
                 );
-
+                
                 if (truncatedMessage) {
                     result.push(truncatedMessage);
                 }
             }
         }
-
+        
         // Before returning, verify we're under the limit and fix if needed
         const finalTokenCount = this.countMessagesTokens(result);
         if (finalTokenCount > targetTokenLength && result.length > 0) {
             const lastResult = result[result.length - 1];
-
+            
             // Aggressively truncate the last message more
             if (typeof lastResult.content === 'string') {
                 const overage = finalTokenCount - targetTokenLength + safetyMargin/2;
                 const currentLength = this.safeGetEncodedLength(lastResult.content);
                 const newLength = Math.max(20, currentLength - overage);
-
+                
                 lastResult.content = getFirstNToken(lastResult.content, newLength - truncationMarkerTokenLength) + truncationMarker;
             }
             // For multimodal content, just remove all but the first text item
@@ -370,17 +372,17 @@ class ModelPlugin {
                 }
             }
         }
-
+        
         // Sort by original index to restore original order
         result.sort((a, b) => a.originalIndex - b.originalIndex);
-
+        
         // Remove originalIndex property from result objects
         return result.map(message => {
             const { originalIndex, ...messageWithoutIndex } = message;
             return messageWithoutIndex;
         });
     }
-
+    
     //convert a messages array to a simple chatML format
     messagesToChatML(messages, addAssistant = true) {
         let output = "";
@@ -397,9 +399,9 @@ class ModelPlugin {
         return output;
     }
 
-    // compile the Prompt
+    // compile the Prompt    
     getCompiledPrompt(text, parameters, prompt) {
-
+        
         const mergeParameters = (promptParameters, parameters) => {
             let result = { ...promptParameters };
             for (let key in parameters) {
@@ -412,6 +414,12 @@ class ModelPlugin {
         const modelPrompt = this.getModelPrompt(prompt, parameters);
         let modelPromptText = '';
 
+        // Handlebars also accepts AST objects. Prompts may only supply template
+        // text; an object from a request must never become executable compiler input.
+        if (modelPrompt.prompt != null && typeof modelPrompt.prompt !== 'string') {
+            throw new TypeError('Model prompt template must be a string');
+        }
+        
         try {
             modelPromptText = modelPrompt.prompt ? HandleBars.compile(modelPrompt.prompt)({ ...combinedParameters, text }) : '';
         } catch (error) {
@@ -419,7 +427,7 @@ class ModelPlugin {
             logger.warn(`Handlebars compilation failed in getCompiledPrompt: ${error.message}. Using original text.`);
             modelPromptText = modelPrompt.prompt || '';
         }
-
+        
         const modelPromptMessages = this.getModelPromptMessages(modelPrompt, combinedParameters, text);
         const modelPromptMessagesML = this.messagesToChatML(modelPromptMessages);
 
@@ -436,11 +444,11 @@ class ModelPlugin {
 
     getModelMaxPromptTokens() {
         const hasMaxReturnTokens = this.promptParameters.maxReturnTokens !== undefined || this.model.maxReturnTokens !== undefined;
-
+        
         const maxPromptTokens = hasMaxReturnTokens
             ? this.getModelMaxTokenLength() - this.getModelMaxReturnTokens()
             : Math.floor(this.getModelMaxTokenLength() * this.getPromptTokenRatio());
-
+        
         return maxPromptTokens;
     }
 
@@ -465,7 +473,7 @@ class ModelPlugin {
         if (!modelPrompt.messages) {
             return null;
         }
-
+    
         // First run handlebars compile on the pathway messages
         const compiledMessages = modelPrompt.messages.map((message) => {
             if (message.content && typeof message.content === 'string') {
@@ -484,7 +492,7 @@ class ModelPlugin {
                 return message;
             }
         });
-
+    
         // Next add in any parameters that are referenced by name in the array
         const expandedMessages = compiledMessages.flatMap((message) => {
             if (typeof message === 'string') {
@@ -505,7 +513,7 @@ class ModelPlugin {
                 return [message];
             }
         });
-
+     
         // Clean up any null messages if they exist
         // Preserve null for assistant messages with tool_calls (per OpenAI spec)
         expandedMessages.forEach((message) => {
@@ -527,7 +535,7 @@ class ModelPlugin {
                 }
             });
         }
-
+        
         return expandedMessages;
     }
 
@@ -548,19 +556,7 @@ class ModelPlugin {
     }
 
     getLength(data) {
-        const isProd = config.get('env') === 'production';
-        let length = 0;
-        let units = isProd ? 'characters' : 'tokens';
-        const text = this.normalizeLengthInput(data);
-        if (text) {
-            if (isProd || text.length > 5000) {
-                length = text.length;
-                units = 'characters';
-            } else {
-                length = encode(text).length;
-            }
-        }
-        return {length, units};
+        return { length: this.normalizeLengthInput(data).length, units: 'characters' };
     }
 
     shortenContent(content, maxWords = 40) {
@@ -578,19 +574,19 @@ class ModelPlugin {
 
     logRequestData(data, responseData, prompt) {
         const modelInput = data.prompt || (data.messages && data.messages[0].content) || (data.length > 0 && data[0].Text) || null;
-
+    
         if (modelInput) {
             const { length, units } = this.getLength(modelInput);
             logger.info(`[request sent containing ${length} ${units}]`);
         }
-
+    
         const responseText = JSON.stringify(responseData);
         const { length, units } = this.getLength(responseText);
         logger.info(`[response received containing ${length} ${units}]`);
-
+    
         prompt && prompt.debugInfo && (prompt.debugInfo += `\n${JSON.stringify(data)}`);
     }
-
+    
     async executeRequest(cortexRequest) {
         const span = latencyTrace.start('modelPlugin.executeRequest', {
             requestId: cortexRequest?.requestId,
@@ -607,9 +603,11 @@ class ModelPlugin {
             this.pathwayName = pathway.name;
             this.pathwayPrompt = pathway.prompt;
 
-            // Search has its own short-lived, provider-aware shared cache.
-            const useSearchCache = cortexRequest.searchCache && config.get('searchCacheEnabled');
-            cortexRequest.cache = useSearchCache ? false
+            const memoryBearing = hasAssistantMemory(cortexRequest.pathwayResolver);
+            const useSearchCache = !memoryBearing && cortexRequest.searchCache && !cortexRequest.bypassLimiter && config.get('searchCacheEnabled');
+            // Search retention is owned by the short-lived shared cache. Never
+            // fall back to the generic seven-day response cache when disabled.
+            cortexRequest.cache = memoryBearing || cortexRequest.searchCache || cortexRequest.bypassLimiter ? false
                 : config.get('enableCache') && (pathway.enableCache || pathway.temperature == 0);
             this.logRequestStart();
 
@@ -624,14 +622,14 @@ class ModelPlugin {
                 responseKind: response?.data && typeof response.data.on === 'function' ? 'stream' : typeof response?.data,
                 requestDuration: response?.duration,
             });
-
+            
             // Add null check and default values for response
             if (!response) {
                 throw new Error('Request failed - no response received');
             }
 
             const { data: responseData, duration: requestDuration } = response;
-
+            
             // Validate response data
             if (!responseData) {
                 throw new Error('Request failed - no data in response');
@@ -639,15 +637,16 @@ class ModelPlugin {
 
             const errorData = Array.isArray(responseData) ? responseData[0] : responseData;
             if (errorData && errorData.error) {
+                if (memoryBearing) throw new Error('Provider returned an error on a private assistant request.');
                 const errorMsg = typeof errorData.error === 'string' ? errorData.error : errorData.error.message;
                 const newError = new Error(errorMsg);
                 newError.data = errorData;
                 throw newError;
             }
-
+        
             this.logAIRequestFinished(requestDuration || 0);
             const parsedData = this.parseResponse(responseData);
-            this.logRequestData(data, parsedData, prompt);
+            if (!memoryBearing) this.logRequestData(data, parsedData, prompt);
 
             latencyTrace.end(span, {
                 requestDuration,
@@ -661,7 +660,7 @@ class ModelPlugin {
                                  ?? error?.response?.data?.error?.message
                                  ?? error?.message
                                  ?? String(error);
-
+            
             const log = cortexRequest?.pathway?.suppressErrorLogging ? logger.debug.bind(logger) : logger.error.bind(logger);
 
             // Log the full error details for debugging
@@ -683,6 +682,7 @@ class ModelPlugin {
             latencyTrace.end(span, { error: errorMessage });
             // Throw a more informative error
             const failure = new Error(`Execution failed for ${this.pathwayName}: ${errorMessage}`);
+            failure.providerStatus = error.status ?? error.response?.status;
             if (cortexRequest.executionPolicy) {
                 // Preserve settlement evidence and status for the chunk owner.
                 Object.assign(failure, {

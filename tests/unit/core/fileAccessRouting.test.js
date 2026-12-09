@@ -169,15 +169,19 @@ test.serial('agent context target exposes its complete generic folder', async t 
         listFilesForFileAccessPlan,
     } = await loadFileUtils();
     const originalGet = axios.get;
-    axios.get = async () => ({
-        data: {
-            files: [
-                { name: 'applet-shared/projects/acme/brief.md', url: 'https://files.test/brief' },
-                { name: 'applet-shared/designs/widget/spec.txt', url: 'https://files.test/spec' },
-                { name: 'applet-shared/AGENTS.md', url: 'https://files.test/agents' },
-            ],
-        },
-    });
+    const capturedUrls = [];
+    axios.get = async (url) => {
+        capturedUrls.push(url);
+        return {
+            data: {
+                files: [
+                    { name: 'applet-shared/projects/acme/brief.md', url: 'https://files.test/brief' },
+                    { name: 'applet-shared/designs/widget/spec.txt', url: 'https://files.test/spec' },
+                    { name: 'applet-shared/AGENTS.md', url: 'https://files.test/agents' },
+                ],
+            },
+        };
+    };
     const plan = [{
         kind: 'app-shared',
         appletId: 'applet-123',
@@ -185,6 +189,12 @@ test.serial('agent context target exposes its complete generic folder', async t 
 
     try {
         const files = await listFilesForFileAccessPlan(plan);
+        t.is(capturedUrls.length, 1);
+        const listUrl = new URL(capturedUrls[0]);
+        t.is(listUrl.searchParams.get('listFolder'), 'true');
+        t.is(listUrl.searchParams.get('contextId'), 'applet-shared:applet-123');
+        t.is(listUrl.searchParams.get('appletId'), 'applet-123');
+        t.is(listUrl.searchParams.get('fileScope'), 'applet-shared');
         t.deepEqual(
             files.map((file) => file.name).sort(),
             [
@@ -212,6 +222,7 @@ test.serial('root files resolve by preserved display filename', async t => {
     const originalGet = axios.get;
     axios.get = async (url) => {
         const parsed = new URL(url);
+        t.is(parsed.searchParams.get('fileScope'), 'applet-shared');
         if (parsed.searchParams.get('operation') === 'listNames') {
             return {
                 data: {
@@ -253,6 +264,7 @@ test.serial('context-qualified file refs disambiguate identical paths across app
     const originalGet = axios.get;
     axios.get = async (url) => {
         const parsed = new URL(url);
+        t.is(parsed.searchParams.get('fileScope'), 'applet-shared');
         if (parsed.searchParams.get('operation') === 'listNames') {
             return {
                 data: {

@@ -63,7 +63,21 @@ test.serial('a cancellation received on another instance aborts the owner', asyn
 test.serial('a cancellation before registration is checked before background execution', async t => {
     await command(caller, 'cancel', 'early-cancel');
     await command(owner, 'register', 'early-cancel', { deadline: Date.now() + 60000 });
-    const started = receive(owner, message => message.started === 'early-cancel');
+    const aborted = receive(owner, message => message.aborted === 'early-cancel');
     await command(caller, 'subscribe', 'early-cancel');
-    t.true((await started).canceled);
+    await aborted;
+    const status = await command(owner, 'status', 'early-cancel');
+    t.true(status.canceled);
+    t.false(status.started);
+});
+
+test.serial('a remote loop acknowledges a follow-up once and retirement leaves delivery unconfirmed', async t => {
+    const id = 'remote-follow-up';
+    await command(owner, 'ownLoop', id);
+    t.true((await command(caller, 'followUp', id)).accepted);
+    t.is((await command(owner, 'drain', id)).count, 1);
+    t.true((await command(caller, 'followUp', id)).accepted);
+    t.is((await command(owner, 'drain', id)).count, 0);
+    await command(owner, 'endLoop', id);
+    t.false((await command(caller, 'followUp', id)).accepted);
 });

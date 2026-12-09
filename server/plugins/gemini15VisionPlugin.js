@@ -4,6 +4,17 @@ import { requestState } from '../requestState.js';
 import { addCitationsToResolver } from '../../lib/pathwayTools.js';
 import logger from '../../lib/logger.js';
 import mime from 'mime-types';
+import { randomUUID } from 'node:crypto';
+
+function isYouTubeMediaUrl(value) {
+    try {
+        const url = new URL(value);
+        return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+            ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'].includes(url.hostname);
+    } catch {
+        return false;
+    }
+}
 
 function parseFunctionCallArgs(args) {
     if (typeof args !== 'string') {
@@ -81,6 +92,9 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
         let modifiedMessages = [];
         let lastAuthor = '';
         let systemParts = [];
+        const toolNames = new Map(messages.flatMap(message => message.tool_calls || [])
+            .filter(call => call?.id && call.function?.name)
+            .map(call => [call.id, call.function.name]));
     
         // Check if the messages are already in the Gemini format
         if (messages[0] && Object.prototype.hasOwnProperty.call(messages[0], 'parts')) {
@@ -116,17 +130,7 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
                             } catch (e) {
                                 args = {};
                             }
-                            const fcPart = {
-                                functionCall: {
-                                    name: tc.function.name,
-                                    args,
-                                }
-                            };
-                            // Preserve thoughtSignature for Gemini 3+ models
-                            if (tc.thoughtSignature) {
-                                fcPart.thoughtSignature = tc.thoughtSignature;
-                            }
-                            parts.push(fcPart);
+                            parts.push(this.buildFunctionCallPart(tc, args));
                         }
                     }
                     if (parts.length > 0) {
@@ -149,6 +153,16 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
                             mimeType || mime_type || image_url?.mimeType || image_url?.mime_type,
                         );
 
+                        const filePart = (mimeType) => {
+                            const result = { fileData: { mimeType, fileUri: fileUrl } };
+                            const { startOffset, endOffset } = part.videoMetadata || {};
+                            if (mimeType?.startsWith('video/') && /^[0-9]+s$/.test(startOffset) &&
+                                /^[0-9]+s$/.test(endOffset) && parseInt(endOffset, 10) > parseInt(startOffset, 10)) {
+                                result.videoMetadata = { startOffset, endOffset };
+                            }
+                            return result;
+                        };
+
                         if (typeof part === 'string') {
                             return { text: inputPart };
                         } else if (type === 'text') {
@@ -163,12 +177,7 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
                                 if (!gcsPath || gcsPath.length < 1) {
                                     return null;
                                 }
-                                return {
-                                    fileData: {
-                                        mimeType: resolvedMimeType,
-                                        fileUri: fileUrl
-                                    }
-                                };
+                                return filePart(resolvedMimeType);
                             } else if (fileUrl.includes('base64,')) {
                                 const base64Data = fileUrl.split('base64,')[1];
                                 if (!base64Data) {
@@ -183,22 +192,12 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
                                         data: base64Data
                                     }
                                 };
-                            } else if (fileUrl.includes('youtube.com/') || fileUrl.includes('youtu.be/')) {
-                                return {
-                                    fileData: {
-                                        mimeType: 'video/youtube',
-                                        fileUri: fileUrl
-                                    }
-                                };
+                            } else if (isYouTubeMediaUrl(fileUrl)) {
+                                return filePart('video/youtube');
                             } else if (fileUrl.startsWith('http://') || fileUrl.startsWith('https://')) {
                                 // Gemini can read directly from HTTP/HTTPS URLs using fileData with fileUri
                                 // No need to fetch and convert to base64
-                                return {
-                                    fileData: {
-                                        mimeType: resolvedMimeType,
-                                        fileUri: fileUrl
-                                    }
-                                };
+                                return filePart(resolvedMimeType);
                             }
                             return null;
                         }
@@ -221,7 +220,7 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
                         // OpenAI: { role: 'tool', tool_call_id: '...', content: '...' }
                         // Gemini: { role: 'function', parts: [{ functionResponse: { name: '...', response: { content: '...' } } }] }
                         const toolCallId = message.tool_call_id || message.toolCallId;
-                        const toolName = toolCallId ? toolCallId.split('_')[0] : 'unknown_tool';
+                        const toolName = toolNames.get(toolCallId) || message.name || (toolCallId ? toolCallId.split('_')[0] : 'unknown_tool');
                         
                         // Convert content array to string if needed (Gemini expects string content)
                         let toolContent = content;
@@ -272,10 +271,8 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
     
         modifiedMessages = normalizeGeminiFunctionCallArgs(modifiedMessages);
 
-        // Gemini requires an odd number of messages
-        if (modifiedMessages.length % 2 === 0) {
-            modifiedMessages = modifiedMessages.slice(1);
-        }
+        // Gemini accepts consecutive user/model/function contents. Removing a
+        // turn to force odd parity drops the user's request on tool continuations.
     
         let system = null;
 
@@ -496,11 +493,18 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
         return result; 
     }
 
+    buildFunctionCallPart(toolCall, args) {
+        return {
+            functionCall: { name: toolCall.function.name, args },
+            ...(toolCall.thoughtSignature ? { thoughtSignature: toolCall.thoughtSignature } : {}),
+        };
+    }
+
     // Build a toolCall object from a Gemini functionCall response
     // Override in subclasses to capture model-specific fields (e.g., thoughtSignature for Gemini 3+)
     buildToolCallFromFunctionCall(part) {
         return {
-            id: part.functionCall.name + '_' + Date.now(),
+            id: part.functionCall.name + '_' + randomUUID(),
             type: "function",
             function: {
                 name: part.functionCall.name,
@@ -514,6 +518,7 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
         if (!data) {
             return data;
         }
+        this.noteContextCacheResponse(data);
 
         // Handle streaming data (array of chunks)
         if (Array.isArray(data)) {
@@ -541,9 +546,27 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
                     output_text: "\n\n*** Response blocked due to safety ratings ***",
                     finishReason: "content_filter",
                     usage: data.usageMetadata || null,
-                    metadata: { model: this.modelName }
+                    metadata: { model: this.modelName, ...(finishReason ? { geminiFinishReason: finishReason } : {}) }
                 });
                 return cortexResponse;
+            }
+
+            // Check for recitation or policy stops before returning partial text as normal completion
+            if (['RECITATION', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION'].includes(finishReason)) {
+                const partialText = (content?.parts || [])
+                    .filter(part => part?.text && !part.thought)
+                    .map(part => part.text)
+                    .join('');
+                logger.warn(`Gemini vision response stopped early with finishReason=${finishReason}`);
+                const notice = finishReason === 'RECITATION'
+                    ? '*** Response stopped early due to recitation restrictions; output is incomplete. ***'
+                    : `*** Response stopped early (${finishReason}); output is incomplete. ***`;
+                return new CortexResponse({
+                    output_text: partialText ? `${partialText}\n\n${notice}` : `\n\n${notice}`,
+                    finishReason: "content_filter",
+                    usage: data.usageMetadata || null,
+                    metadata: { model: this.modelName, geminiFinishReason: finishReason }
+                });
             }
 
             if (finishReason === 'UNEXPECTED_TOOL_CALL') {
@@ -614,6 +637,7 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
     // Override processStreamEvent to handle tool calls
     processStreamEvent(event, requestProgress) {
         const eventData = JSON.parse(event.data);
+        this.noteContextCacheStreamEvent(eventData);
         
         // Initialize requestProgress if needed
         requestProgress = requestProgress || {};
@@ -665,6 +689,7 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
                             index: this.toolCallsBuffer.length - 1,
                             id: toolCall.id,
                             type: "function",
+                            ...(toolCall.thoughtSignature ? { thoughtSignature: toolCall.thoughtSignature } : {}),
                             function: {
                                 name: toolCall.function.name,
                                 arguments: toolCall.function.arguments
@@ -720,7 +745,8 @@ class Gemini15VisionPlugin extends Gemini15ChatPlugin {
                             index,
                             id: tc.id,
                             type: tc.type,
-                            function: tc.function
+                            function: tc.function,
+                            ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {})
                         }))
                     }, finishReason));
                 } else {

@@ -1,3 +1,4 @@
+import { resolveReasoningEffort } from '../../lib/reasoningEffort.js';
 import OpenAIChatPlugin from './openAiChatPlugin.js';
 
 class OpenAIReasoningPlugin extends OpenAIChatPlugin {
@@ -58,15 +59,9 @@ class OpenAIReasoningPlugin extends OpenAIChatPlugin {
 
         const reasoningEffort = parameters.reasoningEffort || this.promptParameters.reasoningEffort;
         if (reasoningEffort) {
-            const effort = reasoningEffort.toLowerCase();
-            const effortMap = this.model.reasoningEffortMap;
-            if (effortMap && effortMap[effort]) {
-                requestParameters.reasoning_effort = effortMap[effort];
-            } else if (['low', 'medium', 'high'].includes(effort)) {
-                requestParameters.reasoning_effort = effort;
-            } else {
-                requestParameters.reasoning_effort = 'low';
-            }
+            const effortModel = this.model.reasoningEffortMap || this.model.metadata?.supportedReasoningEfforts
+                ? this.model : { supportedReasoningEfforts: ['low', 'medium', 'high'] };
+            requestParameters.reasoning_effort = resolveReasoningEffort(effortModel, reasoningEffort.toLowerCase()) || 'low';
         }
         
         if (this.promptParameters.responseFormat) {

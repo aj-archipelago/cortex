@@ -13,7 +13,7 @@ export default {
         contextId: ``,
     },
     max_tokens: 2048,
-    model: 'gemini-pro-vision',
+    model: 'gemini-flash-38-vision',
     useInputChunking: false,
     timeout: 600,
 }

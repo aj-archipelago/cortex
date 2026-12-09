@@ -99,3 +99,9 @@ test('the duplicate-article placeholder guard still rejects without a provider c
     t.is(calls, 0);
     t.regex(resolver.errors[0], /\{\{text\}\}/);
 });
+
+test('malformed JSON does not copy model output into diagnostics', async t => {
+    const { result, resolver } = await executeSummary({ output: 'Confidential headline' });
+    t.is(result, null);
+    t.deepEqual(resolver.errors, ['Model output was not parseable JSON.']);
+});

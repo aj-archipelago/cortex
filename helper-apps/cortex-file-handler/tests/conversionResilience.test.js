@@ -3,7 +3,7 @@ import axios from "axios";
 import fs from "fs";
 import path from "path";
 import { v4 as uuidv4 } from "uuid";
-import XLSX from "xlsx";
+import XLSX from "../src/utils/xlsx.js";
 
 import { port } from "../src/start.js";
 import { gcs, GCS_BUCKETNAME } from "../src/blobHandler.js";

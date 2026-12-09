@@ -16,23 +16,23 @@
     "@azure/storage-blob": "^12.13.0",
     "@distube/ytdl-core": "^4.14.3",
     "@google-cloud/storage": "^7.10.0",
-    "axios": "^1.7.4",
+    "axios": "^1.20.0",
     "busboy": "^1.6.0",
     "cors": "^2.8.5",
     "express": "^4.21.1",
     "fluent-ffmpeg": "^2.1.3",
-    "form-data": "^4.0.0",
+    "form-data": "^4.0.6",
     "ioredis": "^5.3.1",
+    "jsonwebtoken": "^9.0.3",
     "mime-types": "^3.0.1",
     "papaparse": "^5.4.1",
     "pdfjs-dist": "^4.2.67",
     "public-ip": "^6.0.1",
-    "uuid": "11.1.1",
-    "xlsx": "^0.18.5",
-    "jsonwebtoken": "^9.0.3"
+    "uuid": "^11.1.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
-    "@eslint/js": "^9.26.0",
+    "@eslint/js": "^9.39.4",
     "ava": "^5.3.1",
     "dotenv": "^16.3.1",
     "eslint-plugin-import": "^2.31.0",
@@ -54,6 +54,26 @@
     "serial": true
   },
   "overrides": {
-    "uuid": "11.1.1"
+    "@eslint/plugin-kit": "^0.3.5",
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "body-parser@1": "^1.20.6",
+    "brace-expansion@1": "^1.1.21",
+    "fast-xml-parser": "^5.12.0",
+    "follow-redirects": "1.16.3",
+    "form-data@2": "^2.5.6",
+    "form-data@3": "^3.0.5",
+    "form-data@4": "$form-data",
+    "node-forge": "1.4.3",
+    "path-to-regexp@0.1": "^0.1.13",
+    "postcss-selector-parser": "^7.1.6",
+    "proxy-addr": "^2.0.8",
+    "qs": "^6.16.0",
+    "semver@7": "^7.5.2",
+    "undici@6": "^6.28.1",
+    "undici@7": "^7.29.1",
+    "uuid": "$uuid",
+    "ws@7": "^7.5.11",
+    "ws@8": "^8.21.0",
+    "xlsx": "$xlsx"
   }
 }

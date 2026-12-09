@@ -1,4 +1,5 @@
 export default {
+    usesContextMemory: false,
     prompt: `{{text}}`,
     model: `neuralspace`,
     inputParameters: {

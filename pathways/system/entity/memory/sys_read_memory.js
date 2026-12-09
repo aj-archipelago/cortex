@@ -1,8 +1,4 @@
-// this is a low-level system pathway that reads memory from the key-value store
-// it should never try to call other pathways
-
-import { getv } from '../../../../lib/keyValueStorageClient.js';
-import { getvWithDoubleDecryption } from '../../../../lib/keyValueStorageClient.js';
+import { assistantMemory, editorFields, editorScope } from '../../../../lib/assistantMemory.js';
 
 const isValidISOTimestamp = (timestamp) => {
     if (!timestamp) return false;
@@ -80,46 +76,22 @@ export default {
         recentHours: 0,
         numResults: 0,
         stripMetadata: false,
+        entityId: ``,
+        includeRevision: false,
         contextKey: ``
     },
     model: 'oai-gpt4o',
 
+    requestLoggingDisabled: true,
     resolver: async (_parent, args, _contextValue, _info) => {
-        const { contextId, section = 'memoryAll', priority = 0, recentHours = 0, numResults = 0, stripMetadata = false, contextKey } = args;
-        
-        // Validate that contextId is provided
-        if (!contextId) {
-            return JSON.stringify({ error: 'Context error' }, null, 2);
-        }
-        
-        const options = { priority, recentHours, numResults, stripMetadata };
-
-        // this code helps migrate old memory formats
-        if (section === 'memoryLegacy') {
-            const savedContext = (getv && (await getv(`${contextId}`))) || "";
-            return savedContext.memoryContext || "";
-        }
-
-        const validSections = ['memorySelf', 'memoryDirectives', 'memoryTopics', 'memoryUser', 'memoryContext', 'memoryVersion'];
-        const allSections = ['memorySelf', 'memoryDirectives', 'memoryTopics', 'memoryUser', 'memoryContext', 'memoryVersion'];
-
+        const scope = await editorScope(args);
+        const state = await assistantMemory().snapshot(scope, args.contextKey);
+        const section = args.section || 'memoryAll';
         if (section !== 'memoryAll') {
-            if (validSections.includes(section)) {
-                const content = (getvWithDoubleDecryption && (await getvWithDoubleDecryption(`${contextId}-${section}`, contextKey))) || "";
-                return processMemoryContent(content, options);
-            }
-            return "";
+            return Object.hasOwn(state.archive, section) ? processMemoryContent(state.archive[section], args) : '';
         }
-
-        // otherwise, read all sections and return them as a JSON object
-        const memoryContents = {};
-        for (const section of allSections) {
-            if (section === 'memoryContext') continue;
-
-            const content = (getvWithDoubleDecryption && (await getvWithDoubleDecryption(`${contextId}-${section}`, contextKey))) || "";
-            memoryContents[section] = processMemoryContent(content, options);
-        }
-        
-        return JSON.stringify(memoryContents, null, 2);
-    }
-}
+        const result = Object.fromEntries(editorFields.map(name => [name, processMemoryContent(state.archive[name], args)]));
+        if (args.includeRevision) result.memoryRevision = state.revision;
+        return JSON.stringify(result, null, 2);
+    },
+};

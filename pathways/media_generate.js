@@ -71,6 +71,9 @@ const SEEDANCE_2_MODELS = new Set([
 ]);
 
 const REFERENCE_ROLE_ALIASES = {
+    middle_frame: "middle_frame",
+    source: "source",
+    mask: "mask",
     reference: "reference",
     general: "reference",
     general_reference: "reference",
@@ -143,7 +146,7 @@ function splitImageReferences(args, images) {
     };
 }
 
-function validateReferenceRoles(args, modelId, metadata = {}) {
+export function validateReferenceRoles(args, modelId, metadata = {}) {
     const roles = Array.isArray(args.inputImageRoles)
         ? args.inputImageRoles
         : [];
@@ -163,7 +166,19 @@ function validateReferenceRoles(args, modelId, metadata = {}) {
         );
     }
 
-    const supportedRoles = metadata.referenceImageRoles || [];
+    const inputImageRange = metadata.mediaDefaults?.inputImages;
+    const maxInputImages = Array.isArray(inputImageRange)
+        ? Number(inputImageRange[1] ?? inputImageRange[0])
+        : 0;
+    const implicitImageReference =
+        (!Array.isArray(metadata.referenceImageRoles) ||
+            metadata.referenceImageRoles.length === 0) &&
+        metadata.category === "image" &&
+        Number.isFinite(maxInputImages) &&
+        maxInputImages > 0;
+    const supportedRoles = implicitImageReference
+        ? ["reference"]
+        : metadata.referenceImageRoles || [];
     const unsupportedRole = normalizedRoles.find(
         (role) => !supportedRoles.includes(role.normalized),
     );
@@ -177,7 +192,9 @@ function validateReferenceRoles(args, modelId, metadata = {}) {
         );
     }
 
-    const roleLimits = metadata.referenceImageRoleLimits;
+    const roleLimits =
+        metadata.referenceImageRoleLimits ||
+        (implicitImageReference ? { reference: [0, maxInputImages] } : null);
     if (!roleLimits || typeof roleLimits !== "object") return;
 
     const counts = new Map();
@@ -366,7 +383,9 @@ export const PARAM_MAPPERS = {
             resolution: args.resolution, size: args.imageSize || args.size,
             outputFormat: args.outputFormat, negativePrompt: args.negativePrompt,
             generateAudio: args.generateAudio, seed: args.seed,
-            quality: args.quality, numberResults: args.numberResults,
+            quality: args.quality, numberResults: args.numberResults, outputQuality: args.outputQuality,
+            voice: args.voice, language: args.language, sampleRate: args.sampleRate, bitrate: args.bitrate,
+            upscaleFactor: args.upscaleFactor,
             ...Object.fromEntries(Object.keys(priorityMediaParameters).map(key => [key, args[key]])),
         });
     },
@@ -406,6 +425,17 @@ export const PARAM_MAPPERS = {
 
     image_gemini_31_lite(args, images) {
         return PARAM_MAPPERS.image_gemini_31(args, images);
+    },
+
+    image_gemini_nano_banana21(args, images) {
+        return PARAM_MAPPERS.image_gemini_31(args, images);
+    },
+
+    image_gemini_nano_banana3(args, images, videos = [], audios = []) {
+        if (images.length > 14 || videos.length || audios.length) {
+            throw new Error("Nano Banana 3 accepts up to 14 reference images and no video or audio on this pathway");
+        }
+        return { ...PARAM_MAPPERS.image_gemini_31(args, images), background: args.background };
     },
 
     image_gemini_3(args, images) {
@@ -545,6 +575,11 @@ export const PARAM_MAPPERS = {
     },
 
     video_veo(args, images, videos = []) {
+        if (videos.length > 0 && images.length > 0) {
+            throw Object.assign(new Error("Veo video extension cannot include image references or start/end frames. Use only the input video, or remove the video to generate from images."), {
+                code: "VEO_INCOMPATIBLE_INPUTS", status: 400,
+            });
+        }
         const roles = splitImageReferences(args, images);
         const startImage = roles.hasExplicitRoles
             ? roles.startFrames[0]
@@ -804,6 +839,11 @@ export const PARAM_MAPPERS = {
             speaker2Name: args.speaker2Name,
             speaker2VoiceName: args.speaker2VoiceName,
         });
+    },
+
+    tts_gemini38(args) {
+        return omitUndefined({ ...PARAM_MAPPERS.tts_gemini(args), model: args.model,
+            styleInstruction: args.styleInstruction });
     },
 
     tts_replicate(args) {
@@ -1221,7 +1261,7 @@ export default {
                 if (
                     pathwayName.startsWith("music_") ||
                     pathwayName.startsWith("tts_") ||
-                    (pathwayName === "media_replicate" && modelConfig.metadata.category === "audio")
+                    (pathwayName === "media_replicate" && ["audio", "tts"].includes(modelConfig.metadata.category))
                 ) {
                     return normalizeAudioResponse(result, resolver);
                 }

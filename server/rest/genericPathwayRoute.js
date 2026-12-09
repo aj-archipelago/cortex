@@ -6,7 +6,7 @@ import { extractResponseData } from './restUtils.js';
 
 function registerGenericPathwayRoutes(app, pathways, server) {
     for (const [name, pathway] of Object.entries(pathways)) {
-        if (pathway.disabled) continue;
+        if (pathway.disabled || pathway.enableGenericRest === false) continue;
         if (pathway.emulateOpenAIChatModel || pathway.emulateOpenAICompletionModel) continue;
 
         app.post(`/rest/${name}`, async (req, res) => {

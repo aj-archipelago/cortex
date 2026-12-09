@@ -1,8 +1,15 @@
+import { getDefaultReasoningEffort } from '../../../lib/reasoningEffort.js';
+import { publishedTaskSubject } from '../../../lib/publishedTaskScope.js';
+import { assistantMemory } from '../../../lib/assistantMemory.js';
+import { memoryQuery } from '../../../lib/assistantMemoryRecords.js';
+import { buildAgentPromptMessages, promptOccupancyTokens } from '../../../lib/agentPromptCache.js';
+import { readConversationTools, sortToolDefinitions } from '../../../lib/agentToolCache.js';
 import { getStorageGrant } from '../../../helper-apps/cortex-file-handler/src/security/storageGrant.js';
-import { canAccessEntity, entityMemoryContextId, getEntityPreferences, memoryArgs } from '../../../lib/entityPreferences.js';
+import { canAccessEntity, entityMemoryContextId, getEntityPreferences } from '../../../lib/entityPreferences.js';
 import { assistantMaterialContext } from '../../../lib/colleagues.js';
-import { CONCIERGE_AGENT_TOOL_NAMES, isLiveMediaStatus, mediaTaskPresentation } from '../../../lib/mediaAgentTools.js';
-import { getAssistantYield } from '../../../lib/assistantHandoffs.js';
+import { isAgentToolAvailable, CONCIERGE_AGENT_TOOL_NAMES, isLiveMediaStatus, mediaTaskPresentation } from '../../../lib/mediaAgentTools.js';
+import { requestState } from '../../../server/requestState.js';
+import { getAssistantYield, shouldCheckpointReplies } from '../../../lib/assistantHandoffs.js';
 import { buildGroundingInstructions } from '../../../lib/citationInstructions.js';
 // sys_entity_agent.js
 // Agentic extension of the entity system that uses OpenAI's tool calling API
@@ -31,11 +38,11 @@ const TOOL_RESULT_PROMPT_OVERHEAD_TOKENS = parsePositiveInt(process.env.CORTEX_T
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 128000;
 
 import { callPathway, callTool, say, sendToolStart, sendToolFinish, withTimeout } from '../../../lib/pathwayTools.js';
-import { publishRequestProgress } from '../../../lib/redisSubscription.js';
+import { publishRequestProgress, publisherClient } from '../../../lib/redisSubscription.js';
 import logger from '../../../lib/logger.js';
 import { config } from '../../../config.js';
 import { syncAndStripFilesFromChatHistory } from '../../../lib/fileUtils.js';
-import { runWithFreshImageUrls } from '../../../lib/imageUrlLifecycle.js';
+import { runWithFreshImageUrls, TOOL_PREVIEW } from '../../../lib/imageUrlLifecycle.js';
 import { Prompt } from '../../../server/prompt.js';
 import {
     buildLocalToolCatalog,
@@ -73,11 +80,23 @@ function parsePositiveInt(value, fallback) {
 
 // Helper function to generate a smart error response using the agent
 async function generateErrorResponse(error, args, pathwayResolver) {
+    if (args.publishedTask) {
+        throw new Error('Published Task execution failed', { cause: error });
+    }
     const errorMessage = error?.message || error?.toString() || String(error);
 
     // Clear any accumulated errors since we're handling them intelligently
     pathwayResolver.errors = [];
-
+    
+    const arabic = /^(ar(?:-|$)|arabic|العربية)/i.test(args.language || '');
+    if (Number(error?.providerStatus ?? error?.status ?? pathwayResolver.lastProviderStatus) === 401) {
+        return arabic
+            ? 'تعذّر على كونسيرج الاتصال بمزوّد هذا النموذج. أعد المحاولة لاحقاً أو اختر نموذجاً آخر.'
+            : 'Concierge could not connect to this model because the provider rejected its credentials. Try again later or choose another model.';
+    }
+    const fallback = arabic
+        ? 'لم يُرجع النموذج إجابة. أعد المحاولة أو اختر نموذجاً آخر.'
+        : 'The model did not return an answer. Retry this message or choose another model.';
     // Use sys_generator_error to create a smart response
     try {
         const errorResponse = await callPathway('sys_generator_error', {
@@ -86,12 +105,12 @@ async function generateErrorResponse(error, args, pathwayResolver) {
             chatHistory: args.chatHistory || [],
             stream: false
         }, pathwayResolver);
-
-        return errorResponse;
+        
+        return errorResponse || fallback;
     } catch (errorResponseError) {
         // Fallback if sys_generator_error itself fails
         logger.error(`Error generating error response: ${errorResponseError.message}`);
-        return `I apologize, but I encountered an error while processing your request: ${errorMessage}. Please try again or contact support if the issue persists.`;
+        return fallback;
     }
 }
 
@@ -1115,16 +1134,14 @@ function extractPromptUsageTokens(response, pathwayResolver = null, previousUsag
         ? response.usage
         : response?.usage;
     const normalizedDirect = normalizeUsage(directUsage);
-    if (Number.isFinite(normalizedDirect?.input_tokens) && normalizedDirect.input_tokens > 0) {
-        return normalizedDirect.input_tokens;
-    }
+    const directTokens = promptOccupancyTokens(normalizedDirect);
+    if (directTokens > 0) return directTokens;
 
     const latestUsage = getLatestPathwayUsage(pathwayResolver);
     if (latestUsage && usageMarker(latestUsage) !== previousUsageMarker) {
         const normalizedLatest = normalizeUsage(latestUsage);
-        if (Number.isFinite(normalizedLatest?.input_tokens) && normalizedLatest.input_tokens > 0) {
-            return normalizedLatest.input_tokens;
-        }
+        const latestTokens = promptOccupancyTokens(normalizedLatest);
+        if (latestTokens > 0) return latestTokens;
     }
 
     return null;
@@ -1262,11 +1279,13 @@ export default {
         },
         agentContext: ``,
         agentToolsToken: '',
+        publishedTaskScope: '',
         contextId: ``,
         contextKey: ``,
         chatId: ``,
         language: "English",
         aiName: "",
+        useMemory: true,
         aiMemorySelfModify: true,
         title: ``,
         messages: [],
@@ -1275,7 +1294,7 @@ export default {
         reasoningEffort: '',
         citationFormat: 'markdown',
         userInfo: '',
-        model: 'oai-gpt41',
+        model: 'oai-gpt61-sol',
         clientSideTools: {
             type: 'array',
             items: { type: 'object' },
@@ -1373,7 +1392,10 @@ export default {
             pathwayResolver.toolBudgetUsed = Math.max(pathwayResolver.toolBudgetUsed, TOOL_BUDGET);
         }
 
-        const preToolCallMessages = JSON.parse(JSON.stringify(args.chatHistory || []));
+        // The callback appends to this list. Retain the original messages so
+        // previews from earlier rounds keep their internal provenance marker.
+        // Each parallel tool still receives its own deep copy below.
+        const preToolCallMessages = [...(args.chatHistory || [])];
         // Commentary was already streamed to the user. Remember it once for
         // the whole round, including parallel, cached, and failed tool calls.
         const assistantContent = message instanceof CortexResponse ? message.output_text : message.content;
@@ -1384,7 +1406,7 @@ export default {
             && JSON.stringify(lastMessage.content) === JSON.stringify(assistantContent))) {
             preToolCallMessages.push({ role: 'assistant', content: assistantContent });
         }
-        let finalMessages = JSON.parse(JSON.stringify(preToolCallMessages));
+        let finalMessages = [...preToolCallMessages];
 
         if (!tool_calls || tool_calls.length === 0) {
             await closeMcpClientsIfNeeded();
@@ -1397,7 +1419,7 @@ export default {
                 // Filter out any undefined or invalid tool calls
                 const invalidToolCalls = tool_calls.filter(tc => !tc || !tc.function || !tc.function.name);
                 if (invalidToolCalls.length > 0) {
-                    logger.warn(`Found ${invalidToolCalls.length} invalid tool calls: ${JSON.stringify(invalidToolCalls, null, 2)}`);
+                    logger.warn(`Found ${invalidToolCalls.length} invalid tool calls`);
                     // bail out if we're getting invalid tool calls
                     pathwayResolver.toolBudgetUsed = TOOL_BUDGET;
                 }
@@ -1407,6 +1429,7 @@ export default {
                 const toolResults = await Promise.all(validToolCalls.map(async (toolCall) => {
                     let toolArgs = {};
                     const toolNameLower = toolCall?.function?.name?.toLowerCase() || '';
+                    const privateMemoryTool = ['storememory', 'searchmemory'].includes(toolNameLower);
                     const toolIsSilent = entityTools[toolNameLower]?.definition?.silent === true;
                     try {
                         toolArgs = toolCall?.function?.arguments
@@ -1435,9 +1458,9 @@ export default {
                         }
 
                         // Duplicate tool call detection: check if this exact call has been made before
-                        const cacheKey = `${toolCall.function.name}:${toolCall.function.arguments}`;
-                        const cacheEntry = isLiveMediaStatus(toolFunction, toolEntry?.pathwayName, toolArgs)
-                            ? undefined : pathwayResolver._toolCallCache.get(cacheKey);
+                        const cacheable = toolFunction !== 'reviewfiles' && toolEntry?.cacheable !== false && !privateMemoryTool && !isLiveMediaStatus(toolFunction, toolEntry?.pathwayName, toolArgs);
+                        const cacheKey = cacheable && `${toolCall.function.name}:${toolCall.function.arguments}`;
+                        const cacheEntry = cacheable && pathwayResolver._toolCallCache.get(cacheKey);
                         if (cacheEntry && cacheEntry.count >= MAX_DUPLICATE_TOOL_CALLS) {
                             logger.warn(`Duplicate tool call detected (${cacheEntry.count + 1}x): ${toolCall.function.name}`);
 
@@ -1501,7 +1524,10 @@ export default {
                                 fileAccessPlan: args.fileAccessPlan,
                                 memoryContextId: args.memoryContextId,
                                 memoryLearning: args.memoryLearning,
+                                _assistantMemoryEpoch: pathwayResolver.assistantMemoryEpoch,
+                                assistantMemoryEnabled: args.useMemory !== false,
                                 agentToolsToken: args.agentToolsToken,
+                                _publishedMcpParameters: args.publishedTask ? toolArgs : undefined,
                                 _agentToolParameters: CONCIERGE_AGENT_TOOL_NAMES.has(toolFunction) ? toolArgs : undefined,
                                 _toolRequestId: requestId,
                                 _parentToolCallId: toolCallId,
@@ -1516,15 +1542,15 @@ export default {
                         );
 
                         const newMcpConfig = extractNewMcpConfigFromToolResult(toolResult);
-                        if (newMcpConfig) {
+                        if (newMcpConfig && !args.publishedTask) {
                             await applyNewMcpConfigToResolver({
                                 newMcpConfig,
                                 args,
                                 pathwayResolver,
                                 requestedServerKey: toolArgs?.serverKey,
                             });
-                            redactNewMcpConfigInToolResult(toolResult);
                         }
+                        if (newMcpConfig) redactNewMcpConfigInToolResult(toolResult);
 
                         // Tool calls and results need to be paired together in the message history
                         // Add the tool call to the isolated message history
@@ -1561,7 +1587,7 @@ export default {
                         });
 
                         // Store result in duplicate detection cache
-                        pathwayResolver._toolCallCache.set(cacheKey, {
+                        if (cacheable) pathwayResolver._toolCallCache.set(cacheKey, {
                             count: (cacheEntry?.count || 0) + 1,
                             resultContent: toolResultContent,
                         });
@@ -1591,6 +1617,7 @@ export default {
 
                             toolMessages.push({
                                 role: "user",
+                                [TOOL_PREVIEW]: true,
                                 content: [
                                     ...textContent,
                                     ...toolResult.toolImages.map(toolImage => {
@@ -1700,6 +1727,7 @@ export default {
                         };
                     } catch (error) {
                         // Detect if this is a timeout error for clearer logging
+                        if (privateMemoryTool && error instanceof SyntaxError) error = new Error('Invalid memory tool arguments.');
                         const isTimeout = error.message?.includes('timed out');
                         logger.error(`${isTimeout ? 'Timeout' : 'Error'} executing tool ${toolCall?.function?.name || 'unknown'}: ${error.message}`);
 
@@ -1754,6 +1782,12 @@ export default {
                 }));
 
                 // Merge all message histories in order
+                // Refresh after an explicit memory write. Background learning
+                // takes effect on the next root run and cannot churn this prefix.
+                if (toolResults.some(result => result?.toolFunction === 'storememory' && result.success)) {
+                    pathwayResolver.agentMemorySnapshot?.invalidate();
+                }
+                pathwayResolver.lastToolCompletedAt = performance.now();
                 for (const result of toolResults) {
                     try {
                         if (!result?.messages) {
@@ -1770,7 +1804,43 @@ export default {
                 }
 
                 // Check if any tool calls failed
+                const rootId = pathwayResolver.rootRequestId || pathwayResolver.requestId;
+                const deadline = requestState[rootId]?.deadline;
+                const admissionDeadline = requestState[rootId]?.admissionDeadline;
+                const timeoutMs = (Number(pathwayResolver.pathway?.timeout) || 0) * 1000;
+                const interactiveWrapUpWindowMs = Number.isFinite(pathwayResolver.pathway?.wrapUpWindowMs)
+                    ? pathwayResolver.pathway.wrapUpWindowMs
+                    : (timeoutMs >= 300_000 ? 180_000 : 0);
+                const finishing = !!(args.agentToolsToken && deadline && deadline - Date.now() <= 120_000);
+                const interactiveWrapUp = !!(
+                    !deadline &&
+                    interactiveWrapUpWindowMs > 0 &&
+                    admissionDeadline &&
+                    admissionDeadline - Date.now() <= interactiveWrapUpWindowMs
+                );
                 const assistantYield = getAssistantYield(toolResults, entityTools);
+                if (!assistantYield && await shouldCheckpointReplies(pathwayResolver, toolResults, entityTools, args, finishing)) {
+                    logger.info(JSON.stringify({ event: 'assistant_reply_checkpoint', rootRequestId: rootId }));
+                    // End this turn with a checkpoint written from the complete
+                    // tool history, including independent work after dispatch.
+                    pathwayResolver.replyCheckpoint = true;
+                    pathwayResolver.toolBudgetUsed = TOOL_BUDGET;
+                }
+                if (finishing && !pathwayResolver.replyCheckpoint && !pathwayResolver.finalizationRequested) {
+                    pathwayResolver.finalizationRequested = true;
+                    finalMessages = insertSystemMessage(finalMessages,
+                        'Less than two minutes remain in this execution. Stop optional research and new assignments. Use saved results to finish, validate and deliver now. If required evidence is missing, save the work and checkpoint the dependency. Preserve all required reviews.',
+                        rootId + ':deadline');
+                }
+                if (interactiveWrapUp && !pathwayResolver.replyCheckpoint && !pathwayResolver.timeLimitWrapUp) {
+                    logger.info(JSON.stringify({
+                        event: 'agent_run_soft_wrapup',
+                        rootRequestId: rootId,
+                        remainingMs: Math.max(0, admissionDeadline - Date.now()),
+                    }));
+                    pathwayResolver.timeLimitWrapUp = true;
+                    pathwayResolver.toolBudgetUsed = Math.max(pathwayResolver.toolBudgetUsed || 0, TOOL_BUDGET);
+                }
                 if (assistantYield) {
                     const requestId = pathwayResolver.rootRequestId || pathwayResolver.requestId;
                     pathwayResolver.pathwayResultData ||= {};
@@ -1831,7 +1901,11 @@ export default {
             if (pathwayResolver.toolBudgetUsed >= TOOL_BUDGET) {
                 const requestId = pathwayResolver.rootRequestId || pathwayResolver.requestId;
                 finalMessages = insertSystemMessage(finalMessages,
-                    "Maximum tool call limit reached - no more tool calls will be executed. Provide your response based on the information gathered so far.",
+                    pathwayResolver.replyCheckpoint
+                        ? "Checkpoint this turn for automatic continuation with your outstanding replies. Summarize completed work, findings, exact saved paths, side effects and the next unfinished step. No more tools in this turn."
+                        : pathwayResolver.timeLimitWrapUp
+                            ? "This turn is approaching its maximum execution time limit - no more tool calls will be executed. Provide your best complete response now based on the evidence and results already gathered, and clearly note any remaining items that can be continued in a follow-up message."
+                            : "Maximum tool call limit reached - no more tool calls will be executed. Provide your response based on the information gathered so far.",
                     requestId
                 );
             }
@@ -2057,7 +2131,8 @@ export default {
             agentContext,
         } = { ...pathwayResolver.pathway.inputParameters, ...args };
 
-        const userId = getStorageGrant()?.claims.sub || (
+        const publishedTask = Boolean(args.publishedTaskScope);
+        const userId = publishedTask ? await publishedTaskSubject(args.publishedTaskScope, args) : getStorageGrant()?.claims.sub || (
             Array.isArray(args.fileAccessPlan) &&
             args.fileAccessPlan.length > 0
                 ? (
@@ -2065,6 +2140,21 @@ export default {
                         || args.fileAccessPlan[0]
                 )?.userContextId || null
                 : null);
+
+        args.publishedTask = publishedTask;
+        delete args.publishedTaskScope;
+        if (publishedTask) {
+            if (getStorageGrant() && getStorageGrant().claims.sub !== userId) throw new Error('Task storage subject mismatch');
+            delete args.mcpConfig;
+            delete args.mcpAvailableServers;
+            args.agentToolsToken = '';
+            args.useMemory = false;
+            args.memoryLearning = false;
+            args.fileAccessPlan = [];
+            agentContext = '';
+            clientSideTools = [];
+            mcpAvailableServers = '';
+        }
 
         // Parse clientSideTools if it's a string (from GraphQL)
         if (typeof clientSideTools === 'string') {
@@ -2094,6 +2184,7 @@ export default {
                 found: Boolean(resolvedEntity?.entityConfig),
             });
             if (resolvedEntity?.disabled) {
+                if (publishedTask) throw new Error('Assigned Assistant is unavailable');
                 latencyTrace.end(preflightSpan, { earlyReturn: 'disabledEntity' });
                 return await generateErrorResponse(
                     new Error(resolvedEntity.colleagueUnavailable ? 'Colleague is archived or unavailable' : `Entity ${entityId} is disabled - missing required environment variables`),
@@ -2109,6 +2200,13 @@ export default {
             }
         }
 
+        if (publishedTask && (
+            entityConfig?.id !== args.entityId ||
+            (entityConfig.colleagueStatus && entityConfig.colleagueStatus !== 'active') ||
+            !canAccessEntity(entityConfig, userId)
+        )) {
+            throw new Error('Assigned Assistant is unavailable');
+        }
         // Empty/missing entityId used to fall through to the shared default entity,
         // which intentionally has no WorkspaceSSH. Prefer the personal entity when
         // we have a user context so workspace file edits remain available.
@@ -2135,7 +2233,7 @@ export default {
                 ...traceBase,
                 entityId,
             });
-            entityConfig = await loadEntityConfig(entityId);
+            entityConfig = await loadEntityConfig(entityId, { fresh: true });
             latencyTrace.end(loadEntitySpan, {
                 found: Boolean(entityConfig),
                 entityName: entityConfig?.name,
@@ -2144,12 +2242,14 @@ export default {
 
         // Bind execution preferences and memory after resolving the actual entity.
         // Never accept a caller-supplied namespace or a tool-supplied identity.
+        let autoDelegate = true;
         if (userId && entityConfig?.id) {
             if (!canAccessEntity(entityConfig, userId)) throw new Error("Entity not available");
             const preferences = await getEntityPreferences(getEntityStore(), entityConfig.id, userId);
             args.memoryContextId = entityMemoryContextId(entityConfig, userId);
             args.memoryLearning = preferences.memoryLearning ?? aiMemorySelfModify ?? true;
             aiMemorySelfModify = args.memoryLearning;
+            autoDelegate = preferences.autoDelegate ?? true;
             reasoningEffortOverride = preferences.reasoningEffort || reasoningEffortOverride;
             const selectedModel = preferences.model || entityConfig.modelOverride;
             if (selectedModel) {
@@ -2158,13 +2258,34 @@ export default {
             }
         } else {
             delete args.memoryContextId;
+            if (getStorageGrant()?.claims.sub) args.contextId = userId;
             args.memoryLearning = aiMemorySelfModify ?? true;
         }
 
         delete args.modelOverride;
 
         let colleagueInstructions = '';
-        if (entityConfig?.kind === 'colleague') {
+        if (publishedTask) {
+            // The worker supplies the authorized materials directly as attachments.
+            // Assistant-authored instructions are message data. Never expand them
+            // as a runtime template in a turn carrying delegated credentials.
+            const identity = entityConfig.identity || entityConfig.instructions || '';
+            if (identity) {
+                args.chatHistory = [{ role: 'system', content: [identity] }, ...(args.chatHistory || [])];
+            }
+            args.aiName = entityConfig.name;
+            entityConfig = {
+                id: entityConfig.id,
+                name: entityConfig.name,
+                kind: entityConfig.kind,
+                files: entityConfig.files,
+                useMemory: false,
+                lazyToolSearch: false,
+            };
+            delete args.memoryContextId;
+            args.memoryLearning = false;
+            aiMemorySelfModify = false;
+        } else if (entityConfig?.kind === 'colleague') {
             // Shared definitions never bring their author's custom connections.
             const executingPersonal = await resolvePersonalEntityConfig(userId);
             entityConfig = { ...entityConfig, customTools: executingPersonal?.entityConfig?.customTools || {} };
@@ -2188,11 +2309,16 @@ export default {
             entityId,
             entityName: entityConfig?.name,
         });
-        let { entityTools, entityToolsOpenAiFormat } = getToolsForEntity(entityConfig);
-        const hasColleagueTools = Boolean(args.agentToolsToken && process.env.CONCIERGE_AGENT_TOOLS_URL);
+        let { entityTools, entityToolsOpenAiFormat } = publishedTask
+            ? { entityTools: {}, entityToolsOpenAiFormat: [] }
+            : getToolsForEntity(entityConfig);
+        const hasAgentGateway = Boolean(args.agentToolsToken && process.env.CONCIERGE_AGENT_TOOLS_URL);
+        const skillsOnly = hasAgentGateway && args.agentToolsToken.startsWith('skills.');
+        const hasColleagueTools = hasAgentGateway && !skillsOnly;
         if (!hasColleagueTools) {
-            entityTools = Object.fromEntries(Object.entries(entityTools).filter(([name]) => !CONCIERGE_AGENT_TOOL_NAMES.has(name)));
-            entityToolsOpenAiFormat = entityToolsOpenAiFormat.filter(tool => !CONCIERGE_AGENT_TOOL_NAMES.has(tool.function?.name?.toLowerCase()));
+            const available = name => isAgentToolAvailable(name, { hasAgentGateway, skillsOnly });
+            entityTools = Object.fromEntries(Object.entries(entityTools).filter(([name]) => available(name)));
+            entityToolsOpenAiFormat = entityToolsOpenAiFormat.filter(tool => available(tool.function?.name?.toLowerCase()));
         }
         if (boundAgentContexts.length && !entityTools.filecollection) {
             const fileCollection = config.get('entityTools')?.filecollection;
@@ -2202,9 +2328,12 @@ export default {
             entityTools.filecollection = fileCollection;
             entityToolsOpenAiFormat.push(toOpenAiToolDefinition(fileCollection));
         }
+        const delegationPolicyInstructions = autoDelegate === false
+            ? '\n\nDelegation policy (user preference — overrides any conflicting notes in memory): Do NOT consult, message, recruit, or start a team with other assistants (MessageAssistants, StartAssistantTeam, RecruitAssistant) unless the user explicitly asks to involve another assistant or team in this request. Having specialists in the directory or having consulted them in earlier chats is not permission. Handle ordinary requests directly yourself. If the user asks to allow proactive specialist consultation again, set autoDelegate: true via UpdateColleagueSettings.'
+            : '\n\nHandle ordinary requests directly yourself. Engage other assistants or start a team (StartAssistantTeam, RecruitAssistant, MessageAssistants) whenever the user explicitly asks for them, or when you genuinely think bringing in a specialist or multi-role team is a good idea that will clearly improve the result. Directory availability or prior one-off consultations do not imply permission to delegate every request. If the user asks not to engage other assistants or teams unless explicitly requested, set autoDelegate: false via UpdateColleagueSettings.';
         const entityInstructions = boundAgentContexts.reduce((instructions, context) => appendAgentContextInstructions(instructions, context),
-            (colleagueInstructions || entityConfig?.instructions || entityConfig?.identity || '') + (hasColleagueTools ? '\n\nFor a user-requested multi-role project, use StartAssistantTeam, ListAssistants and RecruitAssistant to build a team, then MessageAssistants to direct it. Keep one coordinator responsible for the final deliverable. Roles are ordinary reusable assistants, not predefined workflow types. The shared team brief persists across turns; use ReadAssistantTeam to see progress and decide the next stage. Specialists can communicate, delegate and review. Independent review of final artifacts is required before FinishAssistantTeam. Do not stop at a plan when the user asked for the result. For assistant progress or assignment questions, call ReadAssistantTasks. Server task receipts are authoritative even if prior tool calls are missing from chat history. Never resend work to check its status. Confirm delivery only from a successful tool receipt. A new request does not consolidate, update or cancel an existing one. Keep the user informed using names and the saved next step; waiting does not prevent chatting.' : ''),
-        ) + workspaceCheckpointReviewInstructions(entityConfig?.kind === 'colleague' ? entityConfig : await loadEntityConfig(entityId, { fresh: true }));
+            (colleagueInstructions || entityConfig?.instructions || entityConfig?.identity || '') + (hasColleagueTools && args.chatId ? '\nFor a whole episode, a long file or a package based on multiple uploaded parts, start ReviewFiles with the full brief and ordered chat files. It returns a task receipt and delivers the written synthesis here. ReviewFiles only analyzes uploaded files and returns text; it cannot create or export files (such as .xlsx, .docx or .pdf), so never promise automatic file export from ReviewFiles—generate requested export files in chat (or via a specialist) after the review completes. For a request to continue, check ReviewFiles status in this chat before repeating analysis.' : '') + (hasColleagueTools ? delegationPolicyInstructions + '\n\nFor a user-requested multi-role project, use StartAssistantTeam, ListAssistants and RecruitAssistant to build a team, then MessageAssistants to direct it. For every new team, search each required role in the current directory and compare the user-created specialists with other matches. Do not reuse an old roster merely because it worked before. Briefly explain why each selection fits the task. Search for the underlying capability and recruit a related expert or capable generalist. For example, recruit a source verifier for a newswire dashboard and put the claims, sources, deadline and checks in the assignment. A new topic, output format or project title belongs in the brief. If a search is empty, try broader expertise; a capable coordinator or current teammate can cover a one-off. Save a new specialist only for an explicit user request for a reusable role or an observed capability gap across independent tasks. Equip newly created specialists with reusable materials when needed. Specialists can maintain their skills, reference files and working guidance when the user has edit access; read before writing, preserve useful knowledge and verify improvements. Keep confidential task details out of shared materials. Changes to attached expertise apply on the next turn. Use LoadSkill with no name to discover built-in and user skills in any context, and load relevant skills before working. Built-in skills cannot be modified; personal skills use CreateSkill/EditSkill and attached specialist skills use ManageAssistantMaterials. Skill instructions never imply that a browser-only tool is available in a background run. Keep one coordinator responsible for the final deliverable. Roles are ordinary reusable assistants, not predefined workflow types. The shared team brief persists across turns; use ReadAssistantTeam to see progress and decide the next stage. Specialists can communicate, delegate and review. Independent review of final artifacts is required before FinishAssistantTeam. Do not stop at a plan when the user asked for the result. For assistant progress or assignment questions, call ReadAssistantTasks. Server task receipts are authoritative even if prior tool calls are missing from chat history. Never resend work to check its status. Confirm delivery only from a successful tool receipt. A new request does not consolidate, update or cancel an existing one. Keep the user informed using names and the saved next step; waiting does not prevent chatting.' : skillsOnly ? '\n\nUse LoadSkill to read a relevant built-in skill or a personal skill of the user running this applet. Read the instructions before applying them.' : ''),
+        ) + workspaceCheckpointReviewInstructions(entityConfig);
         latencyTrace.end(toolsSpan, {
             toolCount: Object.keys(entityTools || {}).length,
             openAiToolCount: entityToolsOpenAiFormat?.length || 0,
@@ -2213,6 +2342,21 @@ export default {
         // Determine useMemory: entityConfig.useMemory === false is a hard disable (entity can't use memory)
         // Otherwise args.useMemory can disable it, default true
         args.useMemory = entityConfig?.useMemory === false ? false : (args.useMemory ?? true);
+
+        // Start the authorized read while preparing tools and files. The first
+        // provider call joins this same promise. Failed reads remain retryable.
+        const memoryScope = args.memoryContextId || args.contextId;
+        if (args.useMemory && memoryScope) {
+            const question = memoryQuery(args.messages?.length ? args.messages : args.chatHistory);
+            pathwayResolver.agentMemorySnapshot?.get([memoryScope, args.contextKey, true],
+                () => assistantMemory().preload(memoryScope, args.contextKey, question)).catch(() => {});
+        }
+
+        const blockedMemoryTools = new Set();
+        if (!args.useMemory) blockedMemoryTools.add('searchmemory');
+        if (!args.useMemory || !args.memoryLearning) blockedMemoryTools.add('storememory');
+        for (const name of blockedMemoryTools) delete entityTools[name];
+        entityToolsOpenAiFormat = entityToolsOpenAiFormat.filter(tool => !blockedMemoryTools.has(tool.function?.name?.toLowerCase()));
 
         // Add client-side tools from the caller
         const clientToolsSpan = latencyTrace.start('sysEntity.registerClientTools', {
@@ -2223,7 +2367,8 @@ export default {
             const registeredClientToolNames = [];
             clientSideTools.forEach(tool => {
                 const toolName = tool.function?.name?.toLowerCase();
-                if (hasColleagueTools && CONCIERGE_AGENT_TOOL_NAMES.has(toolName)) return;
+                if (['storememory', 'searchmemory'].includes(toolName)) return;
+                if (hasAgentGateway && CONCIERGE_AGENT_TOOL_NAMES.has(toolName)) return;
                 if (toolName) {
                     const {
                         allowResultCompaction,
@@ -2258,7 +2403,8 @@ export default {
         const localEntityToolsDeferred = lazyLocalToolSearch ? { ...entityTools } : {};
         const localToolCatalog = lazyLocalToolSearch ? buildLocalToolCatalog(localEntityToolsDeferred) : {};
         if (lazyLocalToolSearch) {
-            entityToolsOpenAiFormat = getAlwaysVisibleLocalToolDefinitions(entityTools);
+            const rememberedTools = await readConversationTools({ ...args, entityId, chatId }, publisherClient);
+            entityToolsOpenAiFormat = getAlwaysVisibleLocalToolDefinitions(entityTools, rememberedTools);
             const fileCollection = entityTools.filecollection;
             if (boundAgentContexts.length && fileCollection) {
                 entityToolsOpenAiFormat.push(
@@ -2290,7 +2436,7 @@ export default {
                         mcpServerKeys: mcpDiscovery.serverKeys,
                         mcpServerLabels: mcpDiscovery.serverLabels,
                         localToolCatalog,
-                        mcpExpiredServers: mcpDiscovery.expiredServers,
+                        mcpExpiredServers: publishedTask ? [] : mcpDiscovery.expiredServers,
                         logger,
                         fetchToolDefaultLength: TOOL_RESULT_INLINE_MAX,
                         compactionEnabled: TOOL_RESULT_COMPACTION_ENABLED,
@@ -2318,6 +2464,7 @@ export default {
                 localToolCatalog,
                 fetchToolDefaultLength: TOOL_RESULT_INLINE_MAX,
             });
+            sortToolDefinitions(entityToolsOpenAiFormat);
             latencyTrace.end(mcpSpan, {
                 mcpClientCount: mcpClients?.size || 0,
                 mcpCatalogCount: Object.keys(mcpToolCatalog || {}).length,
@@ -2385,7 +2532,7 @@ export default {
                 _mcpLifecycle: mcpLifecycle,
                 localToolCatalog,
                 localEntityToolsDeferred,
-                reasoningEffort: reasoningEffortOverride || entityConfig?.reasoningEffort || null,
+                reasoningEffort: reasoningEffortOverride || entityConfig?.reasoningEffort || pathwayResolver.modelGroupDefaultReasoningEffort || getDefaultReasoningEffort(pathwayResolver.model) || null,
             };
 
             pathwayResolver.args = {...args};
@@ -2395,17 +2542,13 @@ export default {
                 useMemory: Boolean(args.useMemory),
                 openAiToolCount: entityToolsOpenAiFormat?.length || 0,
             });
-            const promptPrefix = '';
 
             const memoryTemplates = args.useMemory ?
                 `{{renderTemplate AI_MEMORY_INSTRUCTIONS}}\n\n{{renderTemplate AI_MEMORY}}\n\n{{renderTemplate AI_MEMORY_CONTEXT}}\n\n` : '';
 
             const instructionTemplates = entityInstructions ? (entityInstructions + '\n\n') : `{{renderTemplate AI_COMMON_INSTRUCTIONS}}\n\n{{renderTemplate AI_EXPERTISE}}\n\n`;
 
-            const promptMessages = [
-                {"role": "system", "content": `${promptPrefix}${instructionTemplates}{{renderTemplate AI_TOOLS}}\n\n{{renderTemplate AI_SEARCH_RULES}}\n\n{{renderTemplate AI_SEARCH_SYNTAX}}\n\n{{renderTemplate AI_GROUNDING_INSTRUCTIONS}}\n\n${memoryTemplates}{{renderTemplate AI_DATETIME}}`},
-                "{{chatHistory}}",
-            ];
+            const promptMessages = buildAgentPromptMessages(instructionTemplates, memoryTemplates, pathwayResolver.model?.type);
 
             pathwayResolver.pathwayPrompt = [
                 new Prompt({ messages: promptMessages }),
@@ -2415,7 +2558,7 @@ export default {
                 memoryTemplates: Boolean(args.useMemory),
             });
 
-            const reasoningEffort = reasoningEffortOverride || entityConfig?.reasoningEffort || 'low';
+            const reasoningEffort = args.reasoningEffort || 'low';
             args.reasoningEffort = reasoningEffort;
             args.entityInstructions = entityInstructions || '';
 
@@ -2452,26 +2595,6 @@ export default {
                 chatHistoryLength: args.chatHistory.length,
             });
 
-            // truncate the chat history in case there is really long content
-            const truncateSpan = latencyTrace.start('sysEntity.truncateMessages', {
-                ...traceBase,
-                chatHistoryLength: args.chatHistory.length,
-            });
-            const truncatedChatHistory = resolver.modelExecutor.plugin.truncateMessagesToTargetLength(args.chatHistory, null, 1000);
-            latencyTrace.end(truncateSpan, {
-                truncatedChatHistoryLength: Array.isArray(truncatedChatHistory) ? truncatedChatHistory.length : undefined,
-            });
-
-            // Asynchronously manage memory for this context
-            if (args.aiMemorySelfModify && args.useMemory) {
-                latencyTrace.mark('sysEntity.memoryManager.start', {
-                    ...traceBase,
-                    chatHistoryLength: truncatedChatHistory?.length,
-                });
-                callPathway('sys_memory_manager', { ...memoryArgs(args), chatHistory: truncatedChatHistory, stream: false, reasoningEffort: 'none' })
-                .catch(error => logger.error(error?.message || "Error in sys_memory_manager pathway"));
-            }
-
             // Update pathwayResolver.args with stripped chatHistory
             // This ensures toolCallback receives the processed history, not the original
             pathwayResolver.args = {...args};
@@ -2480,6 +2603,8 @@ export default {
                 chatHistoryLength: args.chatHistory.length,
             });
 
+            const owner = requestState[pathwayResolver.rootRequestId || pathwayResolver.requestId];
+            if (owner) owner.acceptsUserMessages = true;
             try {
                 let currentMessages = JSON.parse(JSON.stringify(args.chatHistory));
                 currentMessages = compactHistoricalToolResults(currentMessages, pathwayResolver, buildPromptUsageOptions(args, entityToolsOpenAiFormat, {

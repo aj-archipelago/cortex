@@ -62,6 +62,11 @@ export default {
             return null;
         }
 
+        if (typeof args.text !== 'string' || args.text.trim() === '') {
+            resolver.logError('Article text is required to generate summary bullets.');
+            return null;
+        }
+
         const systemContent = (args.userPrompt && args.userPrompt.trim() !== '')
             ? args.userPrompt
             : DEFAULT_SYSTEM_PROMPT;
@@ -80,28 +85,42 @@ export default {
             ]}),
         ];
 
-        const result = await runAllPrompts({ ...args });
+        const parseAndValidate = (raw) => {
+            if (raw == null) return { error: 'null', parsed: null };
+            let parsed;
+            try {
+                parsed = JSON.parse(raw);
+            } catch {
+                return { error: 'parse', parsed: null };
+            }
+            const bullets = parsed?.bullets;
+            const valid = Array.isArray(bullets)
+                && bullets.length > 0
+                && bullets.every((b) => typeof b === 'string' && b.trim() !== '');
+            return { error: valid ? null : 'shape', parsed, bullets };
+        };
 
-        if (result == null) {
+        let result = await runAllPrompts({ ...args });
+        let check = parseAndValidate(result);
+
+        // Retry once when the model returns an empty bullets array despite non-empty article text.
+        if (check.error === 'shape' && Array.isArray(check.bullets) && check.bullets.length === 0) {
+            result = await runAllPrompts({ ...args });
+            check = parseAndValidate(result);
+        }
+
+        if (check.error === 'null') {
             resolver.logError('Model returned no parseable JSON after retries.');
             return null;
         }
 
-        let parsed = null;
-        try {
-            parsed = JSON.parse(result);
-        } catch ( err ) {
-            // json:true should guarantee parseable output; if it ever doesn't, record the
-            // parse reason so the failure is distinguishable from a wrong-shape result
-            // rather than being re-reported as the generic shape error below.
-            resolver.logError( `Model output was not parseable JSON: ${ err.message }` );
+        if (check.error === 'parse') {
+            resolver.logError('Model output was not parseable JSON.');
             return null;
         }
 
-        const bullets = parsed?.bullets;
-        if (!Array.isArray(bullets)
-            || bullets.length === 0
-            || !bullets.every((b) => typeof b === 'string' && b.trim() !== '')) {
+        if (check.error === 'shape') {
+            const { parsed, bullets } = check;
             // Record structure and correlation only; article and generated text
             // must not be copied into logs or the GraphQL errors field.
             const valueType = (value) => value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;

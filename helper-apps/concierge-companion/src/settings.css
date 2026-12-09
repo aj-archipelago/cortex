@@ -118,6 +118,12 @@ section {
     display: flex;
     gap: 8px;
 }
+#approval .actions, #desktop-card .actions {
+    flex-wrap: wrap;
+}
+#approve-desktop {
+    flex-basis: 100%;
+}
 .actions button:first-child {
     flex: 1;
 }
@@ -282,6 +288,63 @@ li small {
 li button {
     flex-shrink: 0;
 }
+.row-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.access-select {
+    width: auto;
+    padding: 6px 8px;
+    font-size: 11px;
+    min-height: 32px;
+}
+.shell-card {
+    margin-top: 14px;
+    padding: 14px;
+    border-radius: 12px;
+    background: var(--soft);
+}
+.shell-sub {
+    display: block;
+    color: var(--muted);
+    font-size: 11px;
+    margin-top: 2px;
+}
+.switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+    font-size: 12px;
+}
+.switch input {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+}
+.shell-options {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    display: grid;
+    gap: 6px;
+}
+.shell-mode-help {
+    font-size: 11px;
+    margin: 2px 0 0;
+}
+.shell-session-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 4px;
+}
 details {
     margin-top: 16px;
 }
@@ -344,4 +407,13 @@ footer button {
     .actions {
         flex-wrap: wrap;
     }
+}
+
+#desktop-recovery {
+    margin: 18px 0 8px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+}
+#desktop-progress {
+    color: var(--muted);
 }

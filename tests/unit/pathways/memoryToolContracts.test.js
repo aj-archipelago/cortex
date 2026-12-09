@@ -3,15 +3,20 @@ import storeMemory from "../../../pathways/system/entity/tools/sys_tool_store_me
 import searchMemory from "../../../pathways/system/entity/tools/sys_tool_remember.js";
 import repairJson from "../../../pathways/system/sys_repair_json.js";
 
-test("StoreMemory is budgeted as a cheap tool", (t) => {
-  t.is(storeMemory.toolDefinition[0].toolCost, 1);
+test("StoreMemory uses the structured assistant memory contract", (t) => {
+  const def = storeMemory.toolDefinition[0];
+  t.is(def.function.name, "StoreMemory");
+  t.deepEqual(def.function.parameters.properties.action.enum, ["add", "replace", "forget"]);
+  t.truthy(def.function.parameters.properties.content);
+  t.regex(String(storeMemory.executePathway), /assistantMemory\(\)\.update/);
 });
 
-test("StoreMemory accepts numeric-string priorities defensively", (t) => {
-  t.regex(String(storeMemory.executePathway), /Number\.parseInt\(memory\.priority, 10\)/);
+test("SearchMemory reads assistant memory notes without invoking a reasoning model", (t) => {
+  const def = searchMemory.toolDefinition[0];
+  t.is(def.function.name, "SearchMemory");
+  t.regex(String(searchMemory.executePathway), /referenceMemoryNotes/);
 });
 
-test("SearchMemory and JSON repair disable reasoning by default", (t) => {
-  t.regex(String(searchMemory.executePathway), /reasoningEffort:\s*['"]none['"]/);
+test("JSON repair disables reasoning by default", (t) => {
   t.is(repairJson.inputParameters.reasoningEffort, "none");
 });

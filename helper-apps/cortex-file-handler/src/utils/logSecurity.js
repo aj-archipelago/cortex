@@ -1,3 +1,18 @@
+import { format } from 'node:util';
+
+const signedQuery = /(?:[?&]|%3f|%26)(?:amp;)?(?:sig|signature|x-goog-signature|x-amz-signature)(?:=|%3d)/i;
+
+// SDK errors and FFmpeg diagnostics may embed signed URLs inside multiline output.
+export function protectConsole(target) {
+  for (const method of ['log', 'info', 'warn', 'error', 'debug']) {
+    const write = target[method].bind(target);
+    target[method] = (...args) => {
+      const line = format(...args);
+      write(signedQuery.test(line) ? '[Signed URL payload omitted]' : line);
+    };
+  }
+}
+
 /**
  * Security utilities for logging - redacts sensitive information from logs
  */
@@ -22,21 +37,10 @@ export function redactContextId(contextId) {
   return `${contextId.substring(0, 4)}...${contextId.substring(contextId.length - 4)}`;
 }
 
-/**
- * Redacts SAS tokens from Azure Blob Storage URLs for security in logs
- * @param {string} url - The URL that may contain a SAS token
- * @returns {string} - URL with SAS token redacted (everything after ? is replaced with ?[REDACTED])
- */
-export function redactSasToken(url) {
-  if (typeof url !== 'string') return url;
-  // Check if it's an Azure blob URL
-  if (url.includes('blob.core.windows.net') || url.includes('devstoreaccount1')) {
-    const questionMarkIndex = url.indexOf('?');
-    if (questionMarkIndex !== -1) {
-      return url.substring(0, questionMarkIndex) + '?[REDACTED]';
-    }
-  }
-  return url;
+/** Strip URL query strings before writing request and response diagnostics. */
+export function redactSasToken(value) {
+  if (typeof value !== 'string') return value;
+  return value.replace(/(https?:\/\/[^\s?#"'<>]+)\?[^\s"'<>]*/gi, '$1?[REDACTED]');
 }
 
 /**

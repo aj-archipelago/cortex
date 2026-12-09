@@ -18,6 +18,7 @@ function response() {
         write(chunk) { this.chunks.push(chunk); return true; },
         end(chunk) { if (chunk) this.write(chunk); this.writableEnded = true; this.emit('finish'); },
         json(body) { this.end(JSON.stringify(body)); return this; },
+        destroy() { this.destroyed = true; this.emit('close'); },
     });
 }
 
@@ -45,7 +46,8 @@ test('large SSE frames, image data, and opaque context never become token debits
 });
 
 for (const eventType of ['response.completed', 'response.incomplete', 'response.done', 'response.failed', 'response.cancelled']) {
-    test.serial(`Responses passthrough records ${eventType} usage once with cache discounts`, async t => {
+    for (const eofOnly of [false, true]) {
+    test.serial(`Responses passthrough records ${eventType} usage once (terminal at EOF=${eofOnly})`, async t => {
         const adapter = axios.defaults.adapter, record = weeklyCostLimits.record, log = tokenUsageStore.log;
         const records = [], events = [], missing = [];
         const modelName = 'weekly-reported-test';
@@ -66,14 +68,52 @@ for (const eventType of ['response.completed', 'response.incomplete', 'response.
         const terminal = { type: eventType, response: { model: 'gpt-6-astra', status: eventType.slice(9),
             usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 900 }, output_tokens: 7, total_tokens: 1007 },
         } };
-        const frame = `event: ${eventType}\ndata: ${JSON.stringify(terminal)}\n\n`;
+        if (eofOnly) delete terminal.type; // The SSE event name is sufficient.
+        const frame = `event: ${eventType}\ndata: ${JSON.stringify(terminal)}` + (eofOnly ? '' : '\n\n');
         const finished = once(res, 'finish');
         // Fragmenting the frame also exercises the real SSE parser.
-        upstream.write(frame.slice(0, 37)); upstream.write(frame.slice(37)); upstream.end(frame);
+        upstream.write(frame.slice(0, 37)); upstream.write(frame.slice(37));
+        upstream.end(eofOnly ? undefined : frame);
         await finished; res.emit('close');
+        await req.cortexUsageObservation;
+        t.is(req.cortexUsageStreamState, 'upstream_ended');
+        t.is(req.cortexUsageTerminalEvent, eventType);
         t.is(records.length, 1); t.is(events.length, 1); t.is(missing.length, 0);
         t.is(records[0].input_tokens, 100); t.is(records[0].cache_read_input_tokens, 900); t.is(records[0].output_tokens, 7);
         t.false(Boolean(records[0].cost_usage_estimated));
         t.true(res.chunks.join('').includes(JSON.stringify(terminal)), 'forward provider status and payload unchanged');
+    });
+}
+}
+
+for (const reason of ['client_aborted', 'client_disconnected', 'upstream_error', 'upstream_ended']) {
+    test.serial(`missing usage reports ${reason} without inventing a charge`, async t => {
+        const { nativePassthrough } = await import('../../../server/rest/nativePassthrough.js');
+        const req = Object.assign(new EventEmitter(), { body: { stream: true, model: 'fixture' }, path: '/v1/responses' });
+        const res = response(), upstream = new PassThrough(), missing = [], records = [];
+        t.teardown(() => upstream.destroy());
+        await createWeeklyCostMiddleware({ admit: async () => ({}), record: async (_req, usage) => records.push(usage) }, {
+            onMissingUsage: event => missing.push(event),
+        })(req, res, () => {});
+        const adapter = axios.defaults.adapter;
+        let signal;
+        t.teardown(() => { axios.defaults.adapter = adapter; });
+        axios.defaults.adapter = async options => {
+            signal = options.signal;
+            return { status: 200, headers: { 'content-type': 'text/event-stream' }, data: upstream };
+        };
+        await nativePassthrough({ req, res, requestId: 'fixture', modelName: 'fixture', modelType: 'OPENAI-RESPONSES',
+            protocol: 'responses', endpoint: { name: 'fixture', limiter: { schedule: (_options, run) => run() } },
+            prepareRequest: async () => ({ url: 'https://fixture.invalid', headers: {}, data: req.body }),
+        });
+        if (reason === 'client_aborted') { req.emit('aborted'); res.emit('close'); }
+        if (reason === 'client_disconnected') res.emit('close');
+        if (reason === 'upstream_error') upstream.emit('error', new Error('fixture failure'));
+        if (reason === 'upstream_ended') { const finished = once(res, 'finish'); upstream.end(); await finished; }
+        res.emit('close'); res.emit('finish');
+        await req.cortexUsageObservation;
+        t.is(records.length, 0); t.is(missing.length, 1);
+        t.is(missing[0].reason, reason); t.is(missing[0].terminal_event, null);
+        t.is(signal.aborted, reason !== 'upstream_ended');
     });
 }

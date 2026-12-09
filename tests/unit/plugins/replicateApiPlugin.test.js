@@ -468,7 +468,7 @@ test("ReplicateApiPlugin treats extensionless Qwen3 TTS outputs as audio artifac
     ]);
 });
 
-test("ReplicateApiPlugin builds ElevenLabs v3 TTS payload with voice controls", (t) => {
+test("ReplicateApiPlugin builds ElevenLabs v3 TTS payload without unsupported continuity fields", (t) => {
     const plugin = createPlugin({
         pathwayName: "tts_replicate",
         modelName: "replicate-elevenlabs-v3",
@@ -499,12 +499,30 @@ test("ReplicateApiPlugin builds ElevenLabs v3 TTS payload with voice controls", 
             similarity_boost: 0.8,
             style: 0.25,
             speed: 1.1,
-            previous_text: "A storyteller began.",
-            next_text: "The forest listened.",
             language_code: "en",
         },
     });
 });
+
+for (const [parameters, expected] of [
+    [{ languageCode: "Arabic" }, "ar"],
+    [{ languageCode: "العربية" }, "ar"],
+    [{ language_code: "AR_sa", languageCode: "English" }, "ar"],
+    [{ languageCode: "" }, "en"],
+    [{}, "en"],
+]) {
+    test(`ElevenLabs normalizes language ${JSON.stringify(parameters)}`, (t) => {
+        const plugin = createPlugin({
+            pathwayName: "tts_replicate",
+            modelName: "replicate-elevenlabs-v3",
+            metadata: { category: "tts" },
+        });
+        const request = plugin.getRequestParameters("مرحبا", {
+            model: "replicate-elevenlabs-v3", ...parameters,
+        }, { prompt: "{{{text}}}" });
+        t.is(request.input.language_code, expected);
+    });
+}
 
 test("ReplicateApiPlugin builds MiniMax Speech 2.8 TTS payload with audio controls", (t) => {
     const plugin = createPlugin({

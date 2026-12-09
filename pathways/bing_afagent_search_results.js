@@ -6,6 +6,7 @@ export default {
 Freshness preference: {{freshness}}
 Market preference: {{market}}
 Language preference: {{set_lang}}
+Additional search constraints (Google CSE parameter names; apply them to the search): {{searchConstraints}}
 
 Return up to {{count}} distinct web results as JSON only.
 
@@ -31,6 +32,9 @@ Rules:
         freshness: 'week',
         market: 'en-us',
         set_lang: 'en',
+        searchConstraints: '',
+        searchRefresh: false,
+        searchMaxAgeSeconds: { type: 'integer', minimum: 0 }, // Omitted: inherit cache policy.
     },
     timeout: 400,
     model: 'azure-bing-agent-responses',

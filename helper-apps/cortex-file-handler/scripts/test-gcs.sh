@@ -23,44 +23,57 @@ if [ $? -ne 0 ]; then
 fi
 
 # Exit on error
-set -e
+set -euo pipefail
+
+TEST_RUN_ID="cortex-storage-test-$$"
+STARTED_CONTAINERS=()
 
 cleanup() {
     echo "Cleaning up..."
-    if [ ! -z "$AZURITE_PID" ]; then
-        kill $AZURITE_PID 2>/dev/null || true
-    fi
-    if [ -n "$GCS_TEST_CONTAINER_ID" ]; then
-        docker rm -f "$GCS_TEST_CONTAINER_ID" >/dev/null 2>&1 || true
-    fi
+    for container in "${STARTED_CONTAINERS[@]}"; do
+        docker rm -f "$container" >/dev/null 2>&1 || true
+    done
 }
 
 # Set up cleanup trap
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+wait_for_port() {
+    local port="$1"
+    for attempt in {1..30}; do
+        if nc -z 127.0.0.1 "$port"; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "Test service did not start on port $port within 30 seconds" >&2
+    return 1
+}
 
 echo "Starting test environment..."
 
 # Start Azurite if not running
 if ! nc -z localhost 10000; then
     echo "Starting Azurite..."
-    azurite --silent --skipApiVersionCheck --location .azurite --debug .azurite/debug.log &
-    AZURITE_PID=$!
-    # Wait for Azurite to be ready
-    until nc -z localhost 10000; do
-        sleep 1
-    done
+    STARTED_CONTAINERS+=("$TEST_RUN_ID-azurite")
+    docker run -d --name "$TEST_RUN_ID-azurite" \
+        -p 127.0.0.1:10000:10000 \
+        mcr.microsoft.com/azure-storage/azurite:3.35.0 \
+        azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck --silent
+    wait_for_port 10000
 fi
 
 # Start fake-gcs-server if not running
 if ! nc -z localhost 4443; then
     echo "Starting fake-gcs-server..."
-    GCS_TEST_CONTAINER_ID=$(docker run -d \
+    STARTED_CONTAINERS+=("$TEST_RUN_ID-gcs")
+    docker run -d --name "$TEST_RUN_ID-gcs" \
         -p 127.0.0.1:4443:4443 \
-        fsouza/fake-gcs-server -scheme http)
+        fsouza/fake-gcs-server -scheme http
     # Wait for fake-gcs-server to be ready
-    until nc -z localhost 4443; do
-        sleep 1
-    done
+    wait_for_port 4443
 fi
 
 # Create containers

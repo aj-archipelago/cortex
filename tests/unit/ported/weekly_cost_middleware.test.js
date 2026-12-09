@@ -18,6 +18,14 @@ test('unexpected middleware failure returns a service error', async t => {
     await createWeeklyCostMiddleware({ admit: async () => { throw new Error('offline'); } })({}, res, () => { called = true; });
     t.false(called); t.is(res.statusCode, 503);
 });
+test('unknown-policy fallback can reject the cap without inventing a reset date', async t => {
+    const res = response();
+    const limits = { admit: async () => { throw Object.assign(new Error('cap'), {
+        code: 'weekly_cost_limit_exceeded', budget: { weeklyUsd: 500, spentMicros: 500_000_000 },
+    }); } };
+    await createWeeklyCostMiddleware(limits)({}, res, () => t.fail('handler must not run'));
+    t.is(res.statusCode, 429); t.is(res.body.error.resets_at, null); t.is(res.headers['Retry-After'], '30');
+});
 test('disconnect and finish callbacks report unmetered requests once without a debit', async t => {
     const records = [], missing = []; const req = { body: { model: 'missing', messages: [{ content: 'hello' }] } }; const res = response();
     const limits = { admit: async () => ({}), record: async (request, usage) => { request.weeklyCostRecorded = true; records.push(usage); } };
@@ -43,9 +51,8 @@ for (const status of [400, 401, 403, 404, 422, 429]) {
             await createWeeklyCostMiddleware(limits)(req, res, () => {});
             req.weeklyCostUpstreamStarted = true;
             markWeeklyCostUpstreamRejected(req, { response: { status } });
-            // Streaming passthrough wraps provider errors in an HTTP 200 SSE body.
-            res.statusCode = stream ? 200 : status;
-            res.end(stream ? 'event: error\ndata: {"error":"rejected"}\n\n' : '{"error":"rejected"}');
+            res.statusCode = status;
+            res.end('{"error":"rejected"}');
             res.emit('finish'); res.emit('close');
             t.is(records.length, 0);
         });

@@ -1,25 +1,28 @@
 {
   "name": "concierge-companion",
-  "version": "0.2.0",
+  "version": "0.4.4",
   "description": "Use tools on this computer with Concierge",
   "author": "Archipelago contributors",
   "private": true,
   "type": "module",
   "main": "src/main.js",
   "scripts": {
+    "prestart": "node scripts/build-mac-input.mjs",
     "start": "electron .",
+    "test:desktop": "xvfb-run -a -s \"-screen 0 1024x768x24\" electron scripts/desktop-smoke.cjs",
     "pack": "node scripts/build.mjs --dir",
     "dist": "node scripts/build.mjs",
     "dist:signed": "node scripts/build.mjs --signed"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.26.0",
+    "@jitsi/robotjs": "0.6.24",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@modelcontextprotocol/server-filesystem": "2026.8.31",
     "electron-updater": "6.8.9",
-    "ws": "^8.18.3"
+    "ws": "^8.21.0"
   },
   "devDependencies": {
-    "electron": "^41.0.0",
+    "electron": "^42.11.9",
     "electron-builder": "^26.0.12"
   },
   "build": {
@@ -30,7 +33,17 @@
       "package.json",
       "!src/**/*.test.js"
     ],
+    "npmRebuild": false,
+    "asarUnpack": [
+      "node_modules/@jitsi/robotjs/prebuilds/**/*"
+    ],
     "mac": {
+      "extraResources": [
+        {
+          "from": "native/macos-input.node",
+          "to": "macos-input.node"
+        }
+      ],
       "target": [
         {
           "target": "dmg",
@@ -76,6 +89,10 @@
         ]
       }
     ]
+  },
+  "overrides": {
+    "hono": "^4.13.11",
+    "ip-address": "^10.7.4"
   },
   "license": "MIT"
 }

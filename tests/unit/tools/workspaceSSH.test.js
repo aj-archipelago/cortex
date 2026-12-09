@@ -1,6 +1,7 @@
 import test from 'ava';
 import workspaceSSH, {
     resetDestroyTimeoutMs,
+    foregroundShellRequest,
     shouldBlockExpensiveCloudFileScan,
     tokenize,
     toAbsWorkspacePath,
@@ -52,6 +53,15 @@ test('toAbsWorkspacePath › should preserve absolute paths', (t) => {
 test('toAbsWorkspacePath › should normalize relative paths', (t) => {
     t.is(toAbsWorkspacePath('foo.txt'), '/workspace/foo.txt');
     t.is(toAbsWorkspacePath('subdir/bar.txt'), '/workspace/subdir/bar.txt');
+});
+
+test('foreground commands send the requested deadline to the helper and leave time for its receipt', t => {
+    for (const [seconds, timeout] of [[undefined, 300000], [0, 300000], [300, 300000], [0.5, 500], [900, 600000]]) {
+        const request = foregroundShellRequest('fixture', seconds);
+        t.deepEqual(request.body, { command: 'fixture', timeout });
+        t.true(request.timeoutMs > timeout);
+    }
+    for (const invalid of [-5, NaN, Infinity]) t.throws(() => foregroundShellRequest('fixture', invalid));
 });
 
 test('resetDestroyTimeoutMs › should use a 15 minute minimum for reprovision', (t) => {

@@ -14,7 +14,7 @@ import {
   stopTestServer,
   setupTestDirectory,
 } from "./testUtils.helper.js";
-import XLSX from "xlsx";
+import XLSX from "../src/utils/xlsx.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

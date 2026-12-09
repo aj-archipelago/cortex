@@ -28,7 +28,10 @@ function truncate(str, max) {
 }
 
 function normalizeTimeout(timeout) {
-    return Math.min(timeout || DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
+    const ms = Number(timeout);
+    if (!Number.isFinite(ms) || ms <= 0) return DEFAULT_TIMEOUT_MS;
+    if (ms > MAX_TIMEOUT_MS) return MAX_TIMEOUT_MS;
+    return Math.max(1, Math.floor(ms));
 }
 
 function execCommand(command, options = {}) {
@@ -47,13 +50,28 @@ function execCommand(command, options = {}) {
         const proc = spawn('/bin/bash', ['-c', wrappedCommand], {
             cwd,
             env: { ...process.env, HOME: '/root' },
+            detached: true, // Each foreground command owns its POSIX process group.
             stdio: ['ignore', 'pipe', 'pipe'],
         });
 
-        const timer = setTimeout(() => {
+        const stop = () => {
+            if (killed || !proc.pid) return;
             killed = true;
-            proc.kill('SIGKILL');
-        }, timeoutMs);
+            try {
+                process.kill(-proc.pid, 'SIGKILL');
+            } catch (error) {
+                // The command and its children may have just exited.
+                if (error.code !== 'ESRCH') proc.kill('SIGKILL');
+            }
+        };
+        const timer = setTimeout(stop, timeoutMs);
+        const { signal } = options;
+        if (signal?.aborted) stop();
+        else signal?.addEventListener('abort', stop, { once: true });
+        const cleanup = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', stop);
+        };
 
         proc.stdout.on('data', (chunk) => {
             if (stdout.length < MAX_OUTPUT) {
@@ -68,7 +86,7 @@ function execCommand(command, options = {}) {
         });
 
         proc.on('close', (code) => {
-            clearTimeout(timer);
+            cleanup();
             const durationMs = Date.now() - startTime;
             const out = truncate(stdout, MAX_OUTPUT);
             const err = truncate(stderr, MAX_OUTPUT);
@@ -85,7 +103,7 @@ function execCommand(command, options = {}) {
         });
 
         proc.on('error', (e) => {
-            clearTimeout(timer);
+            cleanup();
             resolve({
                 success: false,
                 stdout: '',

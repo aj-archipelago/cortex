@@ -158,3 +158,56 @@ test("parseResponse preserves legacy bing_afagent JSON value shape", (t) => {
     value: "{\"results\":[{\"title\":\"Paris\"}]}",
   });
 });
+
+test('parseResponse preserves Foundry source citations alongside generated text', t => {
+  const plugin = createPlugin();
+  const result = JSON.parse(plugin.parseResponse({ output: [{ type: 'message', content: [{
+    type: 'output_text', text: '{"results":[]}', annotations: [{ type: 'url_citation',
+      title: 'Source', url: 'https://example.com/source', start_index: 0, end_index: 2 }],
+  }] }] }));
+  t.is(result.value, '{"results":[]}');
+  t.is(result.citations[0].url, 'https://example.com/source');
+});
+
+test('search uses one bounded retrieval, hosted endpoint and verified URLs', async t => {
+  const plugin = createPlugin();
+  plugin.admitSearch = async () => ({ provider: 'foundry' });
+  let calls = 0;
+  plugin.sendSearchRequest = async () => { calls++; return { status: 200, data: {
+    status: 'completed', output: [
+      { type: 'web_search_call', status: 'completed', action: { sources: [{ url: 'https://example.org/doc' }] } },
+      { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({ results: [
+        { title: 'Document', url: 'https://example.org/doc', content: 'A source' },
+        { title: 'Invented', url: 'https://example.org/made-up', content: 'Discard this' },
+      ] }) }] },
+    ],
+  } }; };
+  const request = { data: {}, params: {}, headers: {}, url: 'https://test.services.ai.azure.com/api/projects/demo/agents/search/endpoint/protocols/openai/responses',
+    pathway: { name: 'bing_afagent_search_results' }, selectedEndpoint: {} };
+  const result = JSON.parse(await plugin.execute('search', {}, {}, request));
+  t.is(calls, 1);
+  t.is(request.url, 'https://test.services.ai.azure.com/api/projects/demo/agents/CortexSearchLuna20261027/endpoint/protocols/openai/responses?api-version=2025-11-15-preview');
+  t.deepEqual(request.params, {});
+  t.is(request.data.max_tool_calls, 1);
+  t.is(request.data.tools, undefined);
+  t.is(request.data.model, undefined);
+  t.is(request.data.instructions, undefined);
+  t.is(JSON.parse(result.value).results.length, 1);
+  t.deepEqual(request.executionPolicy, { maxAttempts: 1, timeoutMs: 60_000, retryStatuses: [], allowDuplicateRequests: false });
+});
+
+
+test('freshness selects the medium-context hosted agent without overriding its definition', async t => {
+  const plugin = createPlugin();
+  plugin.admitSearch = async () => ({ provider: 'foundry' });
+  plugin.sendSearchRequest = async () => ({ data: { status: 'completed', output: [
+    { type: 'web_search_call', status: 'completed', action: { sources: [] } },
+    { type: 'message', content: [{ type: 'output_text', text: '{"results":[]}' }] },
+  ] } });
+  const request = { data: {}, params: {}, headers: {}, url: 'https://test.services.ai.azure.com/api/projects/demo/agents/old/endpoint/protocols/openai/responses',
+    pathway: { name: 'bing_afagent_search_results' }, selectedEndpoint: {} };
+  await plugin.execute('current news', { freshness: 'd1' }, {}, request);
+  t.true(request.url.includes('/agents/CortexSearchFreshLuna20261027/'));
+  t.regex(request.data.input, /results published since/);
+  t.is(request.data.tools, undefined);
+});

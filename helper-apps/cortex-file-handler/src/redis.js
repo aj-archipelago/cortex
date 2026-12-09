@@ -122,6 +122,55 @@ const createMockClient = () => {
   };
 };
 
+const DEFAULT_REDIS_CONNECT_TIMEOUT_MS = 10000;
+const DEFAULT_REDIS_SOCKET_TIMEOUT_MS = 4000;
+const DEFAULT_REDIS_COMMAND_TIMEOUT_MS = 4000;
+const DEFAULT_REDIS_KEEPALIVE_MS = 15000;
+
+function parsePositiveMs(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const createRetryStrategy = () => (times) => {
+  // Exponential backoff: 200ms, 400ms, 800ms... capped at 30s.
+  // Never permanently stop reconnecting on long-lived replicas so transient
+  // Azure Redis failovers/maintenance windows always recover automatically.
+  const delay = Math.min(100 * Math.pow(2, Math.min(times, 9)), 30000);
+  if (times <= 10 || times % 10 === 0) {
+    console.warn(
+      `[redis] Connection retry attempt ${times}, waiting ${delay}ms`,
+    );
+  }
+  return delay;
+};
+
+const createRedisClientOptions = (env = process.env) => ({
+  retryStrategy: createRetryStrategy(),
+  enableReadyCheck: true,
+  connectTimeout: parsePositiveMs(
+    env.REDIS_CONNECT_TIMEOUT_MS,
+    DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
+  ),
+  // Keep idle TCP connections alive through Azure load balancers/firewalls.
+  keepAlive: parsePositiveMs(env.REDIS_KEEPALIVE_MS, DEFAULT_REDIS_KEEPALIVE_MS),
+  // Destroy half-open sockets promptly instead of hanging ~15m on OS TCP ETIMEDOUT.
+  socketTimeout: parsePositiveMs(
+    env.REDIS_SOCKET_TIMEOUT_MS,
+    DEFAULT_REDIS_SOCKET_TIMEOUT_MS,
+  ),
+  // Bound individual Redis commands so callers degrade gracefully to blob storage.
+  commandTimeout: parsePositiveMs(
+    env.REDIS_COMMAND_TIMEOUT_MS,
+    DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
+  ),
+  // If Redis is down, don't indefinitely queue cache operations in memory.
+  // We'll catch and log failures at call sites instead.
+  enableOfflineQueue: false,
+  // Fail fast on commands during connection issues.
+  maxRetriesPerRequest: 1,
+});
+
 // Only create real Redis client if connection string is provided
 let client;
 if (connectionString && process.env.NODE_ENV !== 'test') {
@@ -130,32 +179,7 @@ if (connectionString && process.env.NODE_ENV !== 'test') {
   //
   // This Redis usage is a cache / coordination layer for the file-handler.
   // It should degrade gracefully when Redis is unavailable.
-  const retryStrategy = (times) => {
-    // Exponential backoff: 100ms, 200ms, 400ms... up to 30s
-    const delay = Math.min(100 * Math.pow(2, times), 30000);
-    // After ~10 attempts, stop retrying (prevents tight reconnect loops forever).
-    if (times > 10) {
-      console.error(
-        `[redis] Connection failed after ${times} attempts. Stopping retries.`,
-      );
-      return null;
-    }
-    console.warn(
-      `[redis] Connection retry attempt ${times}, waiting ${delay}ms`,
-    );
-    return delay;
-  };
-
-  client = new Redis(connectionString, {
-    retryStrategy,
-    enableReadyCheck: true,
-    connectTimeout: 10000,
-    // If Redis is down, don't indefinitely queue cache operations in memory.
-    // We'll catch and log failures at call sites instead.
-    enableOfflineQueue: false,
-    // Fail fast on commands during connection issues.
-    maxRetriesPerRequest: 1,
-  });
+  client = new Redis(connectionString, createRedisClientOptions());
 
   // IMPORTANT: prevent process crashes on connection errors
   client.on("error", (error) => {
@@ -612,6 +636,7 @@ const releaseLock = async (lockKey) => {
 };
 
 export {
+  createRedisClientOptions,
   publishRequestProgress,
   setFileStoreMap,
   getFileStoreMap,

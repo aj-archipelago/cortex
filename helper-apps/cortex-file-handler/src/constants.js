@@ -11,6 +11,8 @@ export const DOC_EXTENSIONS = [
   ".docx",
   ".xls",
   ".xlsx",
+  ".ppt",
+  ".pptx",
 ];
 
 export const IMAGE_EXTENSIONS = [
@@ -59,6 +61,10 @@ export const ACCEPTED_MIME_TYPES = {
   "application/vnd.ms-excel.sheet.macroEnabled.12": [".xlsm"],
   "application/vnd.ms-word.template.macroEnabled.12": [".dotm"],
   "application/vnd.ms-excel.template.macroEnabled.12": [".xltm"],
+  "application/vnd.ms-powerpoint": [".ppt"],
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": [
+    ".pptx",
+  ],
 
   // Image types
   "image/jpeg": [".jpg", ".jpeg"],

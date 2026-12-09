@@ -1,6 +1,43 @@
 // gemini15ChatPlugin.js
 import ModelPlugin from './modelPlugin.js';
 import logger from '../../lib/logger.js';
+import { resolveReasoningEffort } from '../../lib/reasoningEffort.js';
+import {
+    defaultGeminiContextCache,
+    isContextCacheRequested,
+    parseVertexModelEndpoint,
+    splitCacheablePrefix,
+    buildCachedGenerateBody,
+    isMissingCachedContentError,
+    isRejectedCachedRequestError,
+} from '../../lib/geminiContextCache.js';
+
+// Gemini 2.5 thinking budgets per reasoning effort. By default only `none` and
+// `minimal` change anything (thinking off); every other effort keeps the
+// model's dynamic thinking, so callers that default to `low` (sys_entity_agent)
+// are unaffected. A model's `thinkingBudgetMap` config replaces this map.
+// Gemini 3 uses thinkingLevel instead (gemini3ReasoningVisionPlugin.js).
+export const GEMINI_25_THINKING_BUDGETS = Object.freeze({
+    none: 0,
+    minimal: 0,
+});
+// Gemini 2.5 Pro cannot turn thinking off.
+export const GEMINI_25_PRO_MIN_THINKING_BUDGET = 128;
+
+export const GEMINI_RESPONSE_MIME_TYPES = Object.freeze(['application/json', 'text/plain']);
+
+// generationConfig.mediaResolution: how many tokens each image or PDF page
+// costs. Gemini 3 reads a PDF page at 560 tokens by default (low 280, high 1120).
+export const GEMINI_MEDIA_RESOLUTIONS = Object.freeze({
+    low: 'MEDIA_RESOLUTION_LOW',
+    medium: 'MEDIA_RESOLUTION_MEDIUM',
+    high: 'MEDIA_RESOLUTION_HIGH',
+});
+
+const endpointModelId = (url) => {
+    const match = typeof url === 'string' && url.match(/\/models\/([^/:?]+)/);
+    return match ? match[1] : '';
+};
 
 const mergeResults = (data) => {
     let output = '';
@@ -111,10 +148,8 @@ class Gemini15ChatPlugin extends ModelPlugin {
             });
         }
     
-        // Gemini requires an odd number of messages
-        if (modifiedMessages.length % 2 === 0) {
-            modifiedMessages = modifiedMessages.slice(1);
-        }
+        // Gemini accepts consecutive user/model/function contents. Removing a
+        // turn to force odd parity drops the user's request on tool continuations.
 
         const system = { role: 'user', parts: systemParts };
 
@@ -159,12 +194,87 @@ class Gemini15ChatPlugin extends ModelPlugin {
             ...(system ? {systemInstruction: system} : {}),
             ...(geminiTools ? {tools: geminiTools} : {})
         };
+
+        const thinkingBudget = this.getGemini25ThinkingBudget(parameters, cortexRequest);
+        if (thinkingBudget !== null) {
+            requestParameters.generationConfig.thinkingConfig = { thinkingBudget };
+        }
+
+        const responseMimeType = this.getResponseMimeType(parameters);
+        if (responseMimeType) {
+            requestParameters.generationConfig.responseMimeType = responseMimeType;
+        }
+
+        const mediaResolution = this.getMediaResolution(parameters);
+        if (mediaResolution) {
+            requestParameters.generationConfig.mediaResolution = mediaResolution;
+        }
     
         return requestParameters;
     }
 
+    // The Vertex model id this plugin calls, e.g. "gemini-2.5-flash".
+    getEndpointModelId(cortexRequest) {
+        return endpointModelId(cortexRequest?.selectedEndpoint?.url)
+            || endpointModelId(this.model?.endpoints?.[0]?.url)
+            || endpointModelId(this.model?.url);
+    }
+
+    // Gemini 2.5 text models take generationConfig.thinkingConfig.thinkingBudget.
+    // Image models and Gemini 3 (thinkingLevel) override or fail this check.
+    usesGemini25ThinkingBudget(cortexRequest) {
+        const modelId = this.getEndpointModelId(cortexRequest);
+        return /^gemini-2\.5-/.test(modelId) && !/image|tts|audio|live/.test(modelId);
+    }
+
+    // Maps reasoningEffort to a thinking budget. Returns null (leave the
+    // model's dynamic thinking unchanged) when no effort is given, the effort
+    // has no budget, or this is not a Gemini 2.5 text model.
+    getGemini25ThinkingBudget(parameters, cortexRequest) {
+        if (!this.usesGemini25ThinkingBudget(cortexRequest)) return null;
+        const requested = parameters?.reasoningEffort ?? this.promptParameters?.reasoningEffort ?? cortexRequest?.pathway?.reasoningEffort;
+        if (requested === undefined || requested === null || String(requested).trim() === '') return null;
+        const effort = String(requested).trim().toLowerCase();
+
+        const configured = this.model?.thinkingBudgetMap;
+        const budgets = configured || GEMINI_25_THINKING_BUDGETS;
+        // A configured map resolves familiar levels to its nearest lower entry;
+        // the default map only answers its own exact keys.
+        const level = configured
+            ? resolveReasoningEffort({ budgetTokensMap: configured, reasoningEffortMap: this.model?.reasoningEffortMap }, effort)
+            : (Object.hasOwn(GEMINI_25_THINKING_BUDGETS, effort) ? effort : null);
+        if (!level) return null;
+        const budget = Number(budgets[level] ?? (level === 'none' ? 0 : NaN));
+        if (!Number.isFinite(budget) || budget < 0) return null;
+
+        if (/^gemini-2\.5-pro/.test(this.getEndpointModelId(cortexRequest))) {
+            return Math.max(Math.floor(budget), GEMINI_25_PRO_MIN_THINKING_BUDGET);
+        }
+        return Math.floor(budget);
+    }
+
+    // Accepts low/medium/high or the full MEDIA_RESOLUTION_* names, any case.
+    getMediaResolution(parameters) {
+        const value = typeof parameters?.mediaResolution === 'string' ? parameters.mediaResolution.trim().toLowerCase() : '';
+        const level = value.startsWith('media_resolution_') ? value.slice('media_resolution_'.length) : value;
+        return Object.hasOwn(GEMINI_MEDIA_RESOLUTIONS, level) ? GEMINI_MEDIA_RESOLUTIONS[level] : null;
+    }
+
+    getResponseMimeType(parameters) {
+        const value = typeof parameters?.responseMimeType === 'string' ? parameters.responseMimeType.trim().toLowerCase() : '';
+        return GEMINI_RESPONSE_MIME_TYPES.includes(value) ? value : null;
+    }
+
+    // Explicit context caching is offered on the Gemini 1.5/2.5 chat and vision
+    // plugins and on the Gemini 3 reasoning vision plugin. Image plugins opt out.
+    supportsExplicitContextCache() {
+        return true;
+    }
+
     // Parse the response from the new Chat API
     parseResponse(data) {
+        this.noteContextCacheResponse(data);
+
         // Handle CortexResponse objects by returning them as-is
         if (data && typeof data === 'object' && data.constructor && data.constructor.name === 'CortexResponse') {
             return data;
@@ -221,11 +331,107 @@ class Gemini15ChatPlugin extends ModelPlugin {
         const authToken = await gcpAuthTokenHelper.getAccessToken();
         cortexRequest.auth.Authorization = `Bearer ${authToken}`;
 
+        if ((isContextCacheRequested(parameters?.contextCache) || (this.pathwayName === 'sys_entity_agent' && parameters.contextCache !== false)) && this.supportsExplicitContextCache()) {
+            return this.executeWithContextCache(cortexRequest, authToken);
+        }
+
         return this.executeRequest(cortexRequest);
+    }
+
+    // Sends the stable prefix as a Vertex cachedContents resource and the
+    // remaining turns in the request. A cache miss starts the creation in the
+    // background and sends this request uncached; nothing waits for a cache.
+    // Falls back to the uncached request on any cache problem.
+    async executeWithContextCache(cortexRequest, authToken) {
+        const contextCache = this.geminiContextCache || defaultGeminiContextCache;
+        const uncachedData = { ...cortexRequest.data };
+        const endpointUrl = cortexRequest.selectedEndpoint?.url;
+        const target = parseVertexModelEndpoint(endpointUrl);
+        const split = target ? splitCacheablePrefix(uncachedData, { agent: this.pathwayName === 'sys_entity_agent' }) : null;
+        if (!split) {
+            logger.debug(`[gemini context cache] request shape is not cacheable; sending uncached`);
+            return this.executeRequest(cortexRequest);
+        }
+
+        const cache = contextCache.acquire({
+            target,
+            systemInstruction: uncachedData.systemInstruction,
+            prefix: split.prefix,
+            tools: uncachedData.tools,
+            toolConfig: uncachedData.toolConfig,
+            authToken,
+            variant: uncachedData.generationConfig?.mediaResolution || '',
+        });
+        if (!cache) {
+            return this.executeRequest(cortexRequest);
+        }
+
+        cortexRequest.data = buildCachedGenerateBody(uncachedData, split.rest, cache.name);
+        // A retry on another endpoint (region) cannot read this cache.
+        cortexRequest.initCallback = (request) => {
+            if (request.selectedEndpoint?.url !== endpointUrl) {
+                request.data = { ...uncachedData };
+                this.contextCacheLog = null;
+            }
+        };
+        this.contextCacheLog = { status: 'reused', name: cache.name, logged: false };
+
+        try {
+            const result = await this.executeRequest(cortexRequest);
+            if (!cortexRequest.stream) {
+                this.logContextCacheUsage(result?.usage || this.contextCacheLog?.lastUsage);
+            }
+            return result;
+        } catch (error) {
+            const missing = isMissingCachedContentError(error);
+            if (!missing && !isRejectedCachedRequestError(error)) {
+                throw error;
+            }
+            if (missing) {
+                contextCache.drop(cache.key, cache.name);
+            } else {
+                contextCache.markUncacheable(cache.key, `cached request rejected: ${String(error?.message || error).slice(0, 300)}`);
+            }
+            logger.warn(`[gemini context cache] cached request failed (${missing ? 'cache missing' : 'rejected'}); retrying once uncached`);
+            this.contextCacheLog = null;
+            cortexRequest.initCallback = () => {};
+            cortexRequest.data = { ...uncachedData };
+            return this.executeRequest(cortexRequest);
+        }
+    }
+
+    // One info line per cached request with the cached token count Vertex
+    // reports. Creation is logged by the cache when it finishes.
+    logContextCacheUsage(usageMetadata) {
+        const pending = this.contextCacheLog;
+        if (!pending || pending.logged) return;
+        pending.logged = true;
+        const cachedTokens = usageMetadata?.cachedContentTokenCount;
+        const promptTokens = usageMetadata?.promptTokenCount;
+        logger.info(`[gemini context cache] ${pending.status} ${pending.name}` +
+            `${cachedTokens !== undefined ? ` cachedContentTokenCount=${cachedTokens}` : ''}` +
+            `${promptTokens !== undefined ? ` promptTokenCount=${promptTokens}` : ''}`);
+    }
+
+    // Non-streaming responses carry usageMetadata on the response body.
+    noteContextCacheResponse(data) {
+        if (this.contextCacheLog && data && !Array.isArray(data) && data.usageMetadata) {
+            this.contextCacheLog.lastUsage = data.usageMetadata;
+        }
+    }
+
+    // Streaming responses carry usageMetadata on their final event.
+    noteContextCacheStreamEvent(eventData) {
+        if (!this.contextCacheLog || this.contextCacheLog.logged || !eventData) return;
+        if (eventData.usageMetadata) this.contextCacheLog.lastUsage = eventData.usageMetadata;
+        if (eventData.candidates?.[0]?.finishReason) {
+            this.logContextCacheUsage(this.contextCacheLog.lastUsage);
+        }
     }
 
     processStreamEvent(event, requestProgress) {
         const eventData = JSON.parse(event.data);
+        this.noteContextCacheStreamEvent(eventData);
         
         // Initialize requestProgress if needed
         requestProgress = requestProgress || {};
@@ -336,6 +542,8 @@ class Gemini15ChatPlugin extends ModelPlugin {
                         return acc + '* base64 data truncated for log *';
                     } else if (part.fileData) {
                         return acc + part.fileData.fileUri;
+                    } else if (part.functionCall || part.functionResponse) {
+                        return acc + JSON.stringify(part.functionCall || part.functionResponse);
                     }
                     return acc;
                 } , '');
@@ -352,6 +560,8 @@ class Gemini15ChatPlugin extends ModelPlugin {
                     return acc + '* base64 data truncated for log *';
                 } else if (part.fileData) {
                     return acc + part.fileData.fileUri;
+                    } else if (part.functionCall || part.functionResponse) {
+                        return acc + JSON.stringify(part.functionCall || part.functionResponse);
                 }
                 return acc;
             } , '');

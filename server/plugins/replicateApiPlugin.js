@@ -4,7 +4,10 @@ import CortexResponse from "../../lib/cortexResponse.js";
 import logger from "../../lib/logger.js";
 import axios from "axios";
 import mime from "mime-types";
+import { requestState } from '../requestState.js';
+import { rememberPrediction } from '../../lib/replicatePredictionRecovery.js';
 import { buildPriorityMediaInput } from "./replicatePriorityMedia.js";
+import { normalizeTtsLanguageCode } from "../../lib/ttsLanguageCode.js";
 
 // Helper function to collect images from various parameter sources
 const collectImages = (candidate, accumulator) => {
@@ -1760,19 +1763,11 @@ class ReplicateApiPlugin extends ModelPlugin {
                     1.2,
                     1,
                 );
-                const previousText = getFirstDefined(
-                    combinedParameters.previous_text,
-                    combinedParameters.previousText,
-                );
-                const nextText = getFirstDefined(
-                    combinedParameters.next_text,
-                    combinedParameters.nextText,
-                );
-                const languageCode = getFirstDefined(
+                const languageCode = normalizeTtsLanguageCode(getFirstDefined(
                     combinedParameters.language_code,
                     combinedParameters.languageCode,
                     "en",
-                );
+                ));
 
                 requestParameters = {
                     input: omitUndefined({
@@ -1782,8 +1777,6 @@ class ReplicateApiPlugin extends ModelPlugin {
                         similarity_boost: similarityBoost,
                         style,
                         speed,
-                        previous_text: previousText,
-                        next_text: nextText,
                         language_code: languageCode,
                     }),
                 };
@@ -1944,6 +1937,17 @@ class ReplicateApiPlugin extends ModelPlugin {
         // Parse the response to get the actual Replicate data
         const parsedResponse = JSON.parse(response.output_text);
 
+        const resolver = cortexRequest.pathwayResolver;
+        if (parsedResponse?.id && resolver?.rootRequestId && resolver.storageGrant?.claims?.sub) {
+            try {
+                const { publisherClient } = await import('../../lib/redisSubscription.js');
+                await rememberPrediction(publisherClient, requestState[resolver.rootRequestId]?.pathwayResolver, resolver, parsedResponse.id);
+            } catch {
+                // A receipt write failure must not discard a paid prediction already in flight.
+                logger.warn('Could not save Replicate prediction recovery receipt');
+            }
+        }
+
         // If we got a completed response, return it as CortexResponse
         if (parsedResponse?.status === "succeeded") {
             return this.createCortexResponse(response);
@@ -1964,13 +1968,13 @@ class ReplicateApiPlugin extends ModelPlugin {
         }
 
         // Poll for results — video generation needs longer than image generation
-        const isLongRunningMedia = ["audio", "video", "tts"].includes(
-            this.model?.metadata?.category,
-        );
+        const { category, mediaDefaults } = this.model?.metadata || {};
+        const isVideo = category === "video" ||
+            (category === "upscaling" && mediaDefaults?.inputVideos?.[1] > 0);
+        const timeoutMinutes = isVideo ? 30 : ["audio", "tts"].includes(category) ? 15 : 5;
         const pollInterval = 5000;
-        const timeoutMs = (this.model?.metadata?.category === "video" ? 30 : isLongRunningMedia ? 15 : 5) * 60 * 1000;
+        const timeoutMs = timeoutMinutes * 60_000;
         const deadline = startedAt + timeoutMs;
-        const resolver = cortexRequest.pathwayResolver;
         let lastStatus;
         let lastStatusLoggedAt = 0;
 
@@ -2025,7 +2029,11 @@ class ReplicateApiPlugin extends ModelPlugin {
                 );
             } catch (error) {
                 logger.error(
-                    `Error polling prediction ${predictionId}: ${error.message}`,
+                    JSON.stringify({
+                        event: "replicate_prediction_poll_failed",
+                        predictionId,
+                        status: error.response?.status,
+                    }),
                 );
                 throw error;
             }

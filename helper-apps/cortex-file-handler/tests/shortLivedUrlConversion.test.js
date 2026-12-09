@@ -4,7 +4,7 @@ import FormData from 'form-data';
 import { v4 as uuidv4 } from 'uuid';
 import path from 'path';
 import fs from 'fs';
-import XLSX from 'xlsx';
+import XLSX from '../src/utils/xlsx.js';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import { 

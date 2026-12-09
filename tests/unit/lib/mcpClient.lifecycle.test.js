@@ -121,3 +121,31 @@ test.serial('MCP connect deadline aborts an outstanding initialization request',
     t.true(peer.requests.includes('initialize'));
     t.true(await peer.waitFor(() => peer.initializeClosed), 'timed-out initialization must abort the HTTP request');
 });
+
+test('MCP rejects explicit errors, missing receipts, and late canceled results', async t => {
+    let options;
+    let response = { isError: true, structuredContent: { status: 'failed' }, content: [{ type: 'text', text: 'Analytics query rejected' }] };
+    const controller = new AbortController();
+    let cancelDuringCall = false;
+    const clients = new Map([['analytics', { client: { callTool: async (_params, _schema, opts) => {
+        options = opts;
+        if (cancelDuringCall) controller.abort();
+        return response;
+    } } }]]);
+    await t.throwsAsync(callMcpTool(clients, 'analytics__query', {}), { message: /Analytics query rejected/ });
+    response = { content: [] };
+    await t.throwsAsync(callMcpTool(clients, 'analytics__query', {}), { message: /completion is unconfirmed/ });
+    response = { content: [{ type: 'text', text: '0 failed events, 20 successful events' }] };
+    t.is((await callMcpTool(clients, 'analytics__query', {})).result, '0 failed events, 20 successful events');
+    cancelDuringCall = true;
+    await t.throwsAsync(callMcpTool(clients, 'analytics__query', {}, undefined, { signal: controller.signal }), { name: 'AbortError' });
+    t.is(options.signal, controller.signal);
+});
+
+test('discovery points the user to Connectors when the configured service rejects authentication', async t => {
+    const peer = await createMcpHttpServer({ requireAuth: true });
+    t.teardown(() => peer.close());
+    const discovery = createMcpToolDiscovery(JSON.stringify({ custom: { url: peer.url } }));
+    await t.throwsAsync(discovery.discover('custom'), { message: /requires authentication.*\/connectors/ });
+    t.is(discovery.clients.size, 0);
+});

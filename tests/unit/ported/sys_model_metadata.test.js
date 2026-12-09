@@ -2,7 +2,10 @@
 import test from "ava";
 import { config } from "../../../config.js";
 import serverFactory from "../../../index.js";
+import { probeTargets } from "../../../lib/modelSampler.js";
+import { modelEndpoints } from "../../../lib/requestExecutor.js";
 import { buildASTSchema, concatAST, parse } from "graphql";
+import { PathwayResolver } from "../../../server/pathwayResolver.js";
 
 let testServer;
 let testSchema;
@@ -24,8 +27,8 @@ test.after.always("cleanup", async () => {
 
 async function queryMetadata(variables = {}) {
     const response = await testServer.executeOperation({
-        query: `query SysModelMetadata($category: String) {
-            sys_model_metadata(category: $category) { result }
+        query: `query SysModelMetadata($category: String, $includePerformance: Boolean) {
+            sys_model_metadata(category: $category, includePerformance: $includePerformance) { result }
         }`,
         variables,
     });
@@ -35,12 +38,72 @@ async function queryMetadata(variables = {}) {
     return { errors, data: resultStr ? JSON.parse(resultStr) : null };
 }
 
+test("retired o-series choices route legacy callers to the replacement Responses deployment", async t => {
+    const { errors, data } = await queryMetadata({ category: "chat" });
+    t.is(errors, undefined);
+    for (const [legacy, replacement, deployment] of [
+        ["oai-o1", "oai-gpt56-sol", "gpt-5.6-sol"],
+        ["oai-o3", "oai-gpt56-sol", "gpt-5.6-sol"],
+        ["oai-o3-mini", "oai-gpt56-terra", "gpt-5.6-terra"],
+        ["oai-o4-mini", "oai-gpt56-terra", "gpt-5.6-terra"],
+    ]) {
+        t.false(data.models.some(model => model.modelId === legacy));
+        t.is(data.redirects[legacy], replacement);
+        t.truthy(data.models.find(model => model.modelId === replacement));
+        const resolver = new PathwayResolver({
+            config,
+            pathway: { model: legacy, prompt: [] },
+            args: {},
+        });
+        t.is(resolver.modelName, replacement);
+        t.is(resolver.model.type, "OPENAI-RESPONSES");
+        t.is(resolver.model.endpoints[0].params.model, deployment);
+        t.is(new URL(resolver.model.endpoints[0].url).hostname, "api.openai.com");
+        const plugin = resolver.modelExecutor.plugin;
+        let requestBody;
+        plugin.getRequestParameters = async () => ({ model: legacy, messages: [{ role: "user", content: "Hello" }] });
+        plugin.executeRequest = async request => { requestBody = request.data; return { output_text: "Hello" }; };
+        await plugin.execute("Hello", {}, null, {});
+        t.is(requestBody.model, deployment);
+    }
+    for (const [id, alias] of [["oai-o3", "o3"], ["oai-o3-mini", "o3-mini"]]) {
+        const pathway = config.get("pathways")[`sys_rest_streaming_${id.replace(/-/g, "_")}`];
+        t.is(pathway.emulateOpenAIChatModel, alias);
+        t.is(pathway.model, id);
+    }
+});
+
 // Sensitive fields that must never appear in the response
+test("Gemini retirements preserve saved IDs and REST aliases while hiding old choices", async t => {
+    const { errors, data } = await queryMetadata({ category: "chat" });
+    t.is(errors, undefined);
+    for (const legacy of ["gemini-pro-chat", "gemini-pro-vision", "gemini-pro-15-vision", "gemini-flash-15-vision", "gemini-flash-20-vision", "gemini-flash-25-vision", "gemini-pro-25-vision", "gemini-flash-3-vision", "gemini-flash-36-vision", "gemini-flash-37-vision"]) {
+        t.false(data.models.some(model => model.modelId === legacy));
+        t.is(data.redirects[legacy], "gemini-flash-38-vision");
+        const resolver = new PathwayResolver({ config, pathway: { model: legacy, prompt: [] }, args: {} });
+        t.is(resolver.modelName, "gemini-flash-38-vision");
+        t.true(resolver.model.endpoints[0].url.endsWith("/gemini-3.8-flash"));
+        const oldAlias = config.get("models")[legacy]?.emulateOpenAIChatModel;
+        if (oldAlias) {
+            const restPathway = config.get("pathways")[`sys_rest_streaming_${legacy.replace(/-/g, "_")}`];
+            t.is(restPathway.emulateOpenAIChatModel, oldAlias);
+            t.is(restPathway.model, legacy);
+        }
+    }
+    for (const element of ["neon", "hydrogen", "carbon", "argon"]) {
+        const model = data.models.find(entry => entry.modelId === `gemini-4-${element}-vision`);
+        t.truthy(model);
+        t.true(model.isAgentic);
+        t.is(config.get("pathways")[`sys_rest_streaming_gemini_4_${element}_vision`].timeout, 900);
+        t.deepEqual(model.supportedReasoningEfforts, ["neon", "hydrogen"].includes(element) ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"]);
+    }
+});
+
 test("media GraphQL schema declares every priority control and reference array", t => {
     const fields = testSchema.getQueryType().getFields();
     for (const pathway of ["media_generate", "media_replicate"]) {
         const args = fields[pathway].args;
-        for (const [key,type] of Object.entries({fps:"Int",generationMode:"String",watermark:"Boolean",matchInputImage:"Boolean",enablePromptExpansion:"Boolean",layerDecomposition:"Boolean",styleId:"String",styleMatch:"String",sourceUrl:"String",sourceLanguage:"String",targetLanguage:"String",cloningStrength:"Int"})) {
+        for (const [key,type] of Object.entries({complexity:"String",frameCount:"Int",frameDurationMs:"Int",svgModel:"String",contextWindow:"String",fps:"Int",generationMode:"String",watermark:"Boolean",matchInputImage:"Boolean",enablePromptExpansion:"Boolean",layerDecomposition:"Boolean",styleId:"String",styleMatch:"String",sourceUrl:"String",sourceLanguage:"String",targetLanguage:"String",cloningStrength:"Int"})) {
             t.is(args.find(arg => arg.name === key)?.type.name,type,`${pathway}.${key}`);
         }
         t.is(String(args.find(arg => arg.name === "inputAudio").type),"[String]");
@@ -61,12 +124,19 @@ test("priority media metadata exposes complete contracts and gates unavailable m
     }
     t.deepEqual(find("replicate-seedance-2.5").mediaDefaults.inputAudio, [0,10]);
     t.deepEqual(find("replicate-seedance-2.5").availableResolutions, ["480p","720p"]);
-    t.false(find("replicate-minimax-h3").isAvailable);
-    t.regex(find("replicate-minimax-h3").unavailableReason, /published Replicate API schema/);
+    for (const id of ["replicate-minimax-h3", "replicate-minimax-h3-lite", "replicate-minimax-h3-highspeed",
+        "replicate-kling-v4.0", "replicate-kling-v4-flash", "replicate-gpt-image-2.6-flare", "replicate-gpt-image-2.6-sunburst",
+        "replicate-ideogram-4-6-precise-edit", "replicate-p-video-2-pro-lipsync", "replicate-gemini-omni-1.2-flash"]) {
+        const model = find(id);
+        t.truthy(model, id);
+        t.is(model.pathwayName, "media_replicate");
+        t.is(model.isAvailable, find("replicate-seedance-2.5").isAvailable);
+        t.is(model.unavailableReason, find("replicate-seedance-2.5").unavailableReason);
+    }
     t.is(find("google-lyria-3.5-music").requiredEnv, "GEMINI_API_KEY");
     t.is(find("google-lyria-3.5-music").releaseStage, undefined);
-    t.deepEqual(find("gemini-omni-1.1-flash-preview").availableDurations, []);
-    t.deepEqual(find("gemini-omni-1.1-flash-preview").mediaDefaults.inputAudio, [0,0]);
+    t.deepEqual(find("replicate-gemini-omni-1.1").availableDurations, []);
+    t.deepEqual(find("replicate-gemini-omni-1.1").mediaDefaults.inputAudio, [0,0]);
     t.is(find("gemini-flash-38-vision").releaseStage, "ga");
     t.true(find("gemini-flash-38-vision").isAgentic);
 });
@@ -78,7 +148,6 @@ const SENSITIVE_FIELDS = [
     "params",
     "requestsPerSecond",
     "restStreaming",
-    "reasoningEffortMap",
     "budgetTokensMap",
 ];
 
@@ -94,7 +163,7 @@ test("conditional media option contracts survive the metadata API", async t => {
 
 test("priority prompt and visual modes preserve text-only and mixed-reference UI paths", async t => {
     const { data } = await queryMetadata();
-    for (const id of ["replicate-seedance-2.5", "gemini-omni-1.1-flash-preview", "google-lyria-3.5-music"]) {
+    for (const id of ["replicate-seedance-2.5", "google-lyria-3.5-music"]) {
         const model = data.models.find(entry => entry.modelId === id);
         const promptMode = model.mediaInputModes.find(mode => mode.key === "prompt");
         t.true(promptMode.promptRequired, id);
@@ -121,10 +190,10 @@ test("returns non-empty model array with required fields", async (t) => {
         t.truthy(model.displayName, "model should have displayName");
         t.truthy(model.category, "model should have category");
         t.true(
-            ["chat", "image", "video", "audio", "tts", "upscaling", "embedding"].includes(
+            ["chat", "image", "video", "audio", "tts", "upscaling", "embedding", "decision"].includes(
                 model.category,
             ),
-            `category should be chat/image/video/audio/tts/upscaling, got: ${model.category}`,
+            `category should be chat/image/video/audio/tts/upscaling/embedding/decision, got: ${model.category}`,
         );
     }
 });
@@ -208,7 +277,7 @@ test("redirects map is present", async (t) => {
     t.is(data.redirects["claude-45-opus-vertex"], "claude-48-opus-vertex");
     t.is(data.redirects["claude-46-opus-vertex"], "claude-48-opus-vertex");
     t.is(data.redirects["claude-47-opus-vertex"], "claude-48-opus-vertex");
-    t.is(data.redirects["gemini-flash-3-vision"], "gemini-flash-37-vision");
+    t.is(data.redirects["gemini-flash-3-vision"], "gemini-flash-38-vision");
     t.is(
         data.redirects["gemini-flash-lite-31-vision"],
         "gemini-flash-lite-35-vision",
@@ -222,8 +291,8 @@ test("redirected models are hidden from metadata listings", async (t) => {
     t.true(modelIds.includes("claude-45-haiku-vertex"));
     t.true(modelIds.includes("claude-5-sonnet-vertex"));
     t.true(modelIds.includes("claude-48-opus-vertex"));
-    t.true(modelIds.includes("gemini-flash-36-vision"));
-    t.true(modelIds.includes("gemini-flash-37-vision"));
+    t.false(modelIds.includes("gemini-flash-36-vision"));
+    t.true(modelIds.includes("gemini-flash-38-vision"));
     t.true(modelIds.includes("gemini-flash-35-vision"));
     t.true(modelIds.includes("gemini-flash-lite-35-vision"));
     t.false(modelIds.includes("claude-37-sonnet-vertex"));
@@ -240,8 +309,7 @@ test("current Gemini Flash models expose chat metadata", async (t) => {
     const { data } = await queryMetadata({ category: "chat" });
     const expectedModels = [
         ["gemini-flash-35-vision", "Gemini 3.5 Flash", "gemini-flash-35"],
-        ["gemini-flash-36-vision", "Gemini 3.6 Flash", "gemini-flash-36"],
-        ["gemini-flash-37-vision", "Gemini 3.7 Flash", "gemini-flash-37"],
+        ["gemini-flash-38-vision", "Gemini 3.8 Flash", "gemini-flash-38"],
         [
             "gemini-flash-lite-35-vision",
             "Gemini 3.5 Flash Lite",
@@ -258,7 +326,7 @@ test("current Gemini Flash models expose chat metadata", async (t) => {
         t.is(model.type, "GEMINI-3-REASONING-VISION");
         t.is(model.emulateOpenAIChatModel, providerModel);
         t.is(model.maxTokenLength, 1048576);
-        t.is(model.maxReturnTokens, 65535);
+        t.is(model.maxReturnTokens, modelId === "gemini-flash-38-vision" ? 65536 : 65535);
         t.true(model.supportsStreaming);
         t.true(model.isAgentic);
     }
@@ -357,6 +425,47 @@ test("GPT 6 Astra exposes chat metadata without operator pricing", async (t) => 
     t.is(model.params, undefined);
 });
 
+test("GPT 6 Sol and Luna expose reasoning choices and current pricing without secrets", async (t) => {
+    const { data } = await queryMetadata({ category: "chat" });
+    for (const [name, pricing] of [
+        ["Sol", { input: 2, output: 10, cacheWrite: 2.5, cacheRead: 0.2 }],
+        ["Luna", { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 }],
+    ]) {
+        const model = data.models.find(m => m.modelId === `oai-gpt6-${name.toLowerCase()}`);
+        t.truthy(model);
+        t.is(model.displayName, `GPT 6 ${name}`);
+        t.is(model.emulateOpenAIChatModel, `gpt-6-${name.toLowerCase()}`);
+        t.is(model.type, "OPENAI-RESPONSES");
+        t.true(model.isAgentic);
+        t.true(model.supportsStreaming);
+        t.is(model.maxTokenLength, 1050000);
+        t.is(model.maxReturnTokens, 128000);
+        t.deepEqual(model.supportedReasoningEfforts, ["none", "low", "medium", "high", "xhigh", "max"]);
+        t.is(model.pricing, undefined);
+        t.is(model.endpoints, undefined);
+        t.is(model.params, undefined);
+    }
+});
+
+test("GPT 6.1 Terra exposes agentic Responses support and all reasoning levels", async (t) => {
+    const { errors, data } = await queryMetadata({ category: "chat" });
+    t.is(errors, undefined);
+    const model = data.models.find(m => m.modelId === "oai-gpt61-terra");
+    t.truthy(model);
+    t.is(model.displayName, "GPT 6.1 Terra");
+    t.is(model.emulateOpenAIChatModel, "gpt-6.1-terra");
+    t.is(model.provider, "openai");
+    t.is(model.type, "OPENAI-RESPONSES");
+    t.true(model.isAgentic);
+    t.true(model.supportsStreaming);
+    t.is(model.maxTokenLength, 1050000);
+    t.is(model.maxReturnTokens, 128000);
+    t.deepEqual(model.supportedReasoningEfforts, ["none", "low", "medium", "high", "xhigh", "max"]);
+    t.is(model.pricing, undefined);
+    t.is(model.isDefault, undefined);
+    for (const field of SENSITIVE_FIELDS) t.is(model[field], undefined);
+});
+
 test("Codex auto-review is not exposed as a chat model", async (t) => {
     const { data } = await queryMetadata({ category: "chat" });
     const model = data.models.find(
@@ -380,12 +489,13 @@ test("agentic models are flagged", async (t) => {
     t.true(agenticIds.includes("oai-gpt55"));
     t.true(agenticIds.includes("claude-48-opus-vertex"));
     t.true(agenticIds.includes("claude-5-sonnet-vertex"));
-    t.true(agenticIds.includes("gemini-flash-36-vision"));
-    t.true(agenticIds.includes("gemini-flash-37-vision"));
+    t.false(agenticIds.includes("gemini-flash-36-vision"));
+    t.true(agenticIds.includes("gemini-flash-38-vision"));
     t.true(agenticIds.includes("gemini-flash-35-vision"));
     t.true(agenticIds.includes("gemini-flash-lite-35-vision"));
-    t.true(agenticIds.includes("xai-grok-4-3"));
-    t.true(agenticIds.includes("xai-grok-4-20-reasoning"));
+    t.true(agenticIds.includes("xai-grok-4-7"));
+    t.false(agenticIds.includes("xai-grok-4-3"));
+    t.false(agenticIds.includes("xai-grok-4-20-reasoning"));
     t.false(agenticIds.includes("gemini-flash-3-vision"));
     t.false(agenticIds.includes("gemini-flash-lite-31-vision"));
     t.false(agenticIds.includes("xai-grok-4-20-non-reasoning"));
@@ -393,9 +503,10 @@ test("agentic models are flagged", async (t) => {
     t.false(agenticIds.includes("xai-grok-4-1-fast-non-reasoning"));
     t.false(agenticIds.includes("xai-grok-4-20-multi-agent"));
     t.false(agenticIds.includes("xai-grok-4-20-responses"));
+    t.false(agenticIds.includes("xai-grok-4-7-responses"));
 });
 
-test("chat metadata exposes GPT 5.6 Terra as the default and the supported Grok chat set", async (t) => {
+test("chat metadata exposes GPT 5.6 Terra as the default and consolidates Grok onto 4.7", async (t) => {
     const { data } = await queryMetadata({ category: "chat" });
 
     const defaultModels = data.models.filter((m) => m.isDefault);
@@ -405,14 +516,19 @@ test("chat metadata exposes GPT 5.6 Terra as the default and the supported Grok 
     );
 
     const chatIds = data.models.map((m) => m.modelId);
-    t.true(chatIds.includes("xai-grok-4-3"));
-    t.true(chatIds.includes("xai-grok-4-20-reasoning"));
-    t.true(chatIds.includes("xai-grok-4-20-non-reasoning"));
-    t.true(chatIds.includes("xai-grok-4-20-multi-agent"));
-    t.true(chatIds.includes("xai-grok-4-1-fast-reasoning"));
-    t.true(chatIds.includes("xai-grok-4-1-fast-non-reasoning"));
+    t.true(chatIds.includes("xai-grok-4-7"));
+    t.false(chatIds.includes("xai-grok-4-3"));
+    t.false(chatIds.includes("xai-grok-4-20-reasoning"));
+    t.false(chatIds.includes("xai-grok-4-20-non-reasoning"));
+    t.false(chatIds.includes("xai-grok-4-20-multi-agent"));
+    t.false(chatIds.includes("xai-grok-4-1-fast-reasoning"));
+    t.false(chatIds.includes("xai-grok-4-1-fast-non-reasoning"));
     t.false(chatIds.includes("oai-gpt54"));
     t.false(chatIds.includes("xai-grok-4-20-responses"));
+    t.false(chatIds.includes("xai-grok-4-7-responses"));
+    t.is(data.redirects["xai-grok-4-3"], "xai-grok-4-7");
+    t.is(data.redirects["xai-grok-4-20-reasoning"], "xai-grok-4-7");
+    t.is(data.redirects["xai-grok-4-20-responses"], "xai-grok-4-7-responses");
 });
 
 test("regular GPT 5.4 is retired through the Terra redirect", async (t) => {
@@ -426,17 +542,23 @@ test("regular GPT 5.4 is retired through the Terra redirect", async (t) => {
 
 test("public metadata does not invent an operator model group", async (t) => {
     const { data } = await queryMetadata({ category: "chat" });
-    t.false(data.models.some(model => model.isModelGroup));
+    const group = data.models.find((m) => m.modelId === "cortex-agent-chat");
+
+    t.truthy(group);
+    t.is(group.displayName, "Automatic");
+    t.is(group.provider, "cortex");
+    t.true(group.isModelGroup);
+    t.true(group.isAgentic);
 });
 
-test("gpt-chat-latest exposes medium-only reasoning metadata without exposing the raw map", async (t) => {
+test("gpt-chat-latest exposes medium-only reasoning metadata with safe compatibility aliases", async (t) => {
     const { data } = await queryMetadata({ category: "chat" });
     const model = data.models.find((m) => m.modelId === "oai-gpt-chat-latest");
 
     t.truthy(model);
-    t.is(model.displayName, "GPT 5.5 Instant");
+    t.is(model.displayName, "GPT Instant");
     t.deepEqual(model.supportedReasoningEfforts, ["medium"]);
-    t.is(model.reasoningEffortMap, undefined);
+    t.is(model.reasoningEffortMap.xhigh, "medium");
 });
 
 test("media models have required fields", async (t) => {
@@ -827,10 +949,10 @@ test("Replicate ElevenLabs v3 TTS is exposed with schema-backed voice controls",
             defaultValue: 1,
         },
     );
-    t.true(
+    t.false(
         model.mediaControls.some((control) => control.key === "previousText"),
     );
-    t.true(model.mediaControls.some((control) => control.key === "nextText"));
+    t.false(model.mediaControls.some((control) => control.key === "nextText"));
     t.true(
         model.mediaControls.some((control) => control.key === "languageCode"),
     );
@@ -1048,31 +1170,32 @@ test("seedance 2.0 models are exposed with video metadata", async (t) => {
     }
 });
 
-test("Gemini Omni Flash Preview is exposed with video metadata", async (t) => {
+test("Gemini Omni 1.1 Flash is exposed with video metadata", async (t) => {
     const { data } = await queryMetadata({ category: "video" });
     const model = data.models.find(
-        (m) => m.modelId === "gemini-omni-flash-preview",
+        (m) => m.modelId === "replicate-gemini-omni-1.1",
     );
 
     t.truthy(model);
     t.is(model.displayName, "Gemini Omni 1.1 Flash");
-    t.true(model.isDeprecated);
-    t.is(model.replacementModel, "gemini-omni-1.1-flash");
-    t.is(model.provider, "google");
-    t.is(model.type, "GEMINI-INTERACTIONS");
-    t.is(model.pathwayName, "video_gemini_omni");
-    t.is(model.resultKey, "video_gemini_omni");
-    t.deepEqual(model.requiredEnv, ["GCP_SERVICE_ACCOUNT_KEY", "GCP_PROJECT_ID"]);
+    t.is(model.provider, "replicate");
+    t.is(model.type, "REPLICATE-API");
+    t.is(model.pathwayName, "media_replicate");
+    t.is(model.resultKey, "media_replicate");
+    t.is(model.requiredEnv, "REPLICATE_API_KEY");
     t.deepEqual(model.mediaDefaults, {
         inputImages: [0, 10],
-        inputVideos: [0, 3],
+        inputVideos: [0, 1],
         inputAudio: [0, 0],
         aspectRatio: "16:9",
         resolution: "720p",
-        generationMode: "auto",
     });
     t.deepEqual(model.availableDurations, []);
     t.true(model.availableAspectRatios.includes("16:9"));
+    t.deepEqual(model.mediaInputModes.map(mode => ({ key: mode.key, promptRequired: mode.promptRequired, requires: mode.requires })), [
+        { key: "prompt", promptRequired: true, requires: { inputImages: [0, 10], inputVideos: [0, 0] } },
+        { key: "videoEditing", promptRequired: true, requires: { inputImages: [0, 0], inputVideos: [1, 1] } },
+    ]);
 });
 
 test("dreamactor m2.0 is exposed with video metadata", async (t) => {
@@ -1477,7 +1600,174 @@ test.serial("retired picker entries keep their IDs and depend on replacement ava
         t.true(find("google-lyria-3-pro-music").isDeprecated);
         t.is(find("google-lyria-3-pro-music").pathwayName, "music_lyria_pro");
         t.is(find("google-lyria-3-pro-music").replacementModel, "google-lyria-3.5-music");
-        t.true(find("gemini-omni-flash-preview").isDeprecated);
+        t.falsy(find("gemini-omni-flash-preview"));
+        t.is(find("replicate-gemini-omni-1.1").pathwayName, "media_replicate");
         t.false(find("azure-mai-image-2.6-flash").isAvailable);
     } finally { config.set("geminiApiKey", original); }
+});
+
+test("all chat models publish reasoning levels and safe aliases including group members", async t => {
+    const { data } = await queryMetadata({ category: "chat" });
+    for (const model of data.models) {
+        t.true(Array.isArray(model.supportedReasoningEfforts), model.modelId);
+        for (const [key, value] of Object.entries(model.reasoningEffortMap)) {
+            t.regex(key, /^[a-z][a-z0-9_-]{0,63}$/);
+            t.true(model.supportedReasoningEfforts.includes(value), `${model.modelId}.${key}`);
+        }
+    }
+    const coding = data.models.find(model => model.modelId === "cortex-agent-chat");
+    t.deepEqual(coding.supportedReasoningEfforts, ["low", "medium", "high"]);
+    t.true(data.models.find(model => model.modelId === "oai-gpt6-sol").supportedReasoningEfforts.includes("xhigh"));
+    const gemini = data.models.find(model => model.modelId === "gemini-flash-38-vision");
+    t.is(gemini.reasoningEffortMap.xhigh, "high");
+});
+
+test("picker curation preserves legacy catalog entries and exposes optional safe probe data", async t => {
+    const { errors, data } = await queryMetadata({ category: "chat", includePerformance: true });
+    t.is(errors, undefined);
+    const targets = new Set(probeTargets(config, modelEndpoints));
+    for (const entry of data.models.filter(m => !m.isModelGroup && m.isAvailable !== false && m.supportsStreaming !== false)) {
+        t.true(targets.has(entry.modelId), entry.modelId);
+    }
+    for (const id of ["oai-gpt62-sol", "oai-gpt62-astra", "gemini-4-argon-vision", "gemini-4-hydrogen-vision", "claude-48-opus-vertex", "xai-grok-4-7", "kimi-k3-1-pro"]) {
+        const model = data.models.find(m => m.modelId === id);
+        t.true(model.pickerFeatured, id);
+        t.truthy(model.responsiveness);
+        t.deepEqual(Object.keys(model.responsiveness).filter(key => !["status", "timeToFirstByteMs", "sampledAt", "expiresAt", "sampleCount"].includes(key)), []);
+    }
+    t.false(data.models.find(m => m.modelId === "oai-gpt51").pickerFeatured);
+    t.false(data.models.find(m => m.modelId === "oai-gpt54-pro").pickerFeatured);
+    t.is(data.redirects["oai-gpt54-pro"], undefined);
+    const group = config.get("modelGroups")["cortex-agent-chat"];
+    t.deepEqual(group.members, ["gemini-4-neon-vision", "oai-gpt62-sol", "gemini-4-hydrogen-vision"]);
+    t.is(group.selection, "fastest");
+    const ordinary = await queryMetadata({ category: "chat" });
+    t.true(ordinary.data.models.every(m => m.responsiveness === undefined));
+});
+
+test("saved Kimi K2.6 choices and REST aliases resolve to the K3.1 Pro adapter", async t => {
+    const { errors, data } = await queryMetadata({ category: "chat" });
+    t.is(errors, undefined);
+    t.false(data.models.some(model => model.modelId === "kimi-k2-6"));
+    t.is(data.redirects["kimi-k2-6"], "kimi-k3-1-pro");
+    const model = data.models.find(model => model.modelId === "kimi-k3-1-pro");
+    t.is(model.displayName, "Kimi K3.1 Pro");
+    t.is(model.provider, "moonshot");
+    t.deepEqual(model.supportedReasoningEfforts, ["low", "medium", "high"]);
+
+    for (const id of ["kimi-k2-6", "kimi-k3-1-pro"]) {
+        const restPathway = config.get("pathways")[`sys_rest_streaming_${id.replace(/-/g, "_")}`];
+        t.is(restPathway.emulateOpenAIChatModel, id === "kimi-k2-6" ? "kimi-k2.6" : "kimi-k3.1-pro");
+        const resolver = new PathwayResolver({ config, pathway: restPathway, args: {} });
+        t.is(resolver.modelName, "kimi-k3-1-pro");
+        t.is(resolver.model.type, "KIMI-CHAT");
+        t.is(resolver.model.endpoints[0].params.model, "Kimi-K3.1-Pro");
+        const parameters = await resolver.modelExecutor.plugin.getRequestParameters("Hello", {
+            messages: [{ role: "user", content: "Hello" }],
+            reasoningEffort: "xhigh",
+            max_completion_tokens: 128,
+        }, resolver.pathwayPrompt[0]);
+        t.is(parameters.reasoning_effort, "high");
+        t.is(parameters.max_completion_tokens, 128);
+        t.is(parameters.max_tokens, undefined);
+    }
+});
+
+test("Gemini 4 Neon is selectable with a synchronous REST default and explicit streaming", async t => {
+    const { errors, data } = await queryMetadata({ category: "chat" });
+    t.is(errors, undefined);
+    const entry = data.models.find(model => model.modelId === "gemini-4-neon-vision");
+    t.is(entry.displayName, "Gemini 4 Neon");
+    t.true(entry.pickerFeatured);
+    t.true(entry.isAgentic);
+    t.deepEqual(entry.supportedReasoningEfforts, ["low", "medium", "high", "xhigh"]);
+    t.is(entry.reasoningEffortMap.none, "low");
+    t.is(entry.maxTokenLength, 1048576);
+    t.is(entry.maxReturnTokens, 65536);
+    const name = "sys_rest_streaming_gemini_4_neon_vision";
+    const pathway = config.get("pathways")[name];
+    t.is(pathway.emulateOpenAIChatModel, "gemini-4-neon");
+    const field = testSchema.getQueryType().getFields()[name];
+    t.false(field.args.find(arg => arg.name === "stream").defaultValue);
+    for (const stream of [false, true]) {
+        const resolver = new PathwayResolver({ config, pathway, args: { stream } });
+        t.is(resolver.modelName, "gemini-4-neon-vision");
+        const request = resolver.modelExecutor.plugin.getRequestParameters("Hello", {
+            messages: [{ role: "user", content: "Hello" }], stream, reasoningEffort: "xhigh",
+        }, resolver.pathwayPrompt[0]);
+        t.is(request.generationConfig.thinkingConfig.thinkingLevel, "xhigh");
+        t.true(resolver.model.endpoints[0].url.endsWith("/gemini-4-neon"));
+    }
+});
+
+test("GPT 6.2 uses the East US Responses deployments without redirecting saved predecessors", async t => {
+    const { errors, data } = await queryMetadata({ category: "chat" });
+    t.is(errors, undefined);
+    for (const [id, alias, predecessor] of [
+        ["oai-gpt62-sol", "gpt-6.2-sol", "oai-gpt61-sol"],
+        ["oai-gpt62-astra", "gpt-6.2-astra", "oai-gpt6-astra"],
+    ]) {
+        const entry = data.models.find(model => model.modelId === id);
+        t.truthy(entry);
+        t.deepEqual(entry.supportedReasoningEfforts, ["low", "medium", "high", "xhigh", "max"]);
+        t.is(entry.reasoningEffortMap.none, "low");
+        t.is(entry.reasoningEffortMap.minimal, "low");
+        t.is(entry.maxTokenLength, 1050000);
+        t.is(entry.maxReturnTokens, 128000);
+        const old = data.models.find(model => model.modelId === predecessor);
+        t.false(old.pickerFeatured);
+        t.is(data.redirects[predecessor], undefined);
+        const saved = new PathwayResolver({ config, pathway: { model: predecessor, prompt: [] }, args: {} });
+        t.is(saved.modelName, predecessor);
+
+        const pathway = config.get("pathways")[`sys_rest_streaming_${id.replace(/-/g, "_")}`];
+        t.is(pathway.emulateOpenAIChatModel, alias);
+        const restField = testSchema.getQueryType().getFields()[`sys_rest_streaming_${id.replace(/-/g, "_")}`];
+        const streamArg = restField.args.find(arg => arg.name === "stream");
+        t.is(String(streamArg.type), "Boolean");
+        t.false(streamArg.defaultValue, "REST calls that omit stream must wait for the answer");
+        const resolver = new PathwayResolver({ config, pathway, args: {} });
+        t.is(resolver.modelName, id);
+        t.is(resolver.model.type, "OPENAI-RESPONSES");
+        t.is(resolver.model.endpoints[0].url, "https://api.openai.com/v1/responses");
+        t.is(resolver.model.endpoints[0].params.model, alias);
+        let outgoing;
+        const plugin = resolver.modelExecutor.plugin;
+        plugin.executeRequest = async request => {
+            outgoing = request.data;
+            return { output_text: "Hello" };
+        };
+        for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+            await plugin.execute("Hello", {
+                messages: [{ role: "user", content: "Hello" }],
+                reasoningEffort: effort,
+            }, resolver.pathwayPrompt[0], {});
+            t.is(outgoing.reasoning.effort, ["none", "minimal"].includes(effort) ? "low" : effort);
+        }
+        for (const stream of [false, true]) {
+            await plugin.execute("Hello", {
+                messages: [{ role: "user", content: "Hello" }],
+                reasoningEffort: "low",
+                stream,
+            }, resolver.pathwayPrompt[0], {});
+            t.is(outgoing.stream, stream);
+        }
+    }
+    t.deepEqual(config.get("modelGroups")["cortex-default-coding"].members, ["gemini-4-neon-vision", "oai-gpt62-astra", "oai-gpt62-sol"]);
+});
+
+test.serial("picker reads probes from the active server runtime", async t => {
+    const endpoint = modelEndpoints["oai-gpt61-sol"].endpoints[0];
+    endpoint.monitor.recordTTFB(1234, "ping");
+    try {
+        const { errors, data } = await queryMetadata({ category: "chat", includePerformance: true });
+        t.is(errors, undefined);
+        const model = data.models.find(m => m.modelId === "oai-gpt61-sol");
+        t.is(model.responsiveness.status, "quick");
+        t.is(model.responsiveness.timeToFirstByteMs, 1234);
+        t.true(model.responsiveness.sampleCount > 0);
+    } finally {
+        endpoint.monitor.pingTtfbDurations.clear();
+        endpoint.monitor.lastPingSampleAt = 0;
+    }
 });

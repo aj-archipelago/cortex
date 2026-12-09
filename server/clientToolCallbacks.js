@@ -2,12 +2,82 @@
 // Storage and management for pending client-side tool callbacks
 
 import logger from '../lib/logger.js';
+import { createHash, randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
+import { acceptUserMessage } from './pendingUserMessages.js';
 import { config } from '../config.js';
+import { registerAbortRequest } from './requestState.js';
 
 // Map to store pending client tool callbacks
 // Key: toolCallbackId, Value: { resolve, reject, timeout, requestId, lastHeartbeatAt }
 const pendingCallbacks = new Map();
+// Bounded receipts retain hashes, never client payloads or screenshots.
+const receipts = new Map();
+const acknowledgements = new Map();
+const RECEIPT_TTL_MS = 300000;
+const ACK_TIMEOUT_MS = 2500;
+const MAX_RECEIPTS = 2048;
+const ackChannel = 'clientToolAcknowledgements';
+const resultHash = result => createHash('sha256').update(JSON.stringify(result)).digest('hex');
+function pruneReceipts() {
+    for (const [id, receipt] of receipts) {
+        if (receipt.expiresAt <= Date.now()) receipts.delete(id);
+    }
+    while (receipts.size >= MAX_RECEIPTS) receipts.delete(receipts.keys().next().value);
+}
+
+async function handleMessage(channel, message) {
+    try {
+        const data = JSON.parse(message);
+        if (channel === ackChannel) {
+            acknowledgements.get(data.ackId)?.(data.accepted === true);
+            return;
+        }
+        if (channel === 'pendingUserMessages' || channel === 'agentFollowUps') {
+            const accepted = acceptUserMessage(data.requestId, data.userMessage, data.messageId);
+            if (accepted && data.ackId) {
+                await publisherClient.publish(ackChannel, JSON.stringify({ ackId: data.ackId, accepted }));
+            }
+            return;
+        }
+        const { toolCallbackId, requestId, executionId, ackId } = data;
+        const accepted = channel === clientToolCallbackChannel
+            ? (data.rejection ? rejectClientToolCallbackLocal(toolCallbackId, new Error(data.rejection))
+                : resolveClientToolCallbackLocal(toolCallbackId, data.result, requestId, executionId))
+            : channel === clientToolHeartbeatChannel
+                ? recordClientToolHeartbeatLocal(toolCallbackId, requestId, executionId)
+                : false;
+        // Only an owning callback or matching receipt acknowledges acceptance.
+        if (ackId && accepted && publisherClient) {
+            await publisherClient.publish(ackChannel, JSON.stringify({ ackId, accepted: true }));
+        }
+    } catch (error) {
+        logger.error(`Error processing client tool message from Redis: ${error.message}`);
+    }
+}
+
+async function publishAndConfirm(channel, payload) {
+    if (!publisherClient || acknowledgements.size >= MAX_RECEIPTS) return false;
+    const ackId = randomUUID();
+    return new Promise(resolve => {
+        const finish = accepted => {
+            clearTimeout(timer);
+            acknowledgements.delete(ackId);
+            resolve(accepted);
+        };
+        const timer = setTimeout(() => finish(false), ACK_TIMEOUT_MS);
+        acknowledgements.set(ackId, finish);
+        Promise.resolve().then(() => publisherClient.publish(channel, JSON.stringify({ ...payload, ackId })))
+            .catch(() => finish(false));
+    });
+}
+
+
+export async function queueUserMessage(requestId, message, messageId = randomUUID()) {
+    if (!requestId || !message) return false;
+    if (acceptUserMessage(requestId, message, messageId)) return true;
+    return publishAndConfirm('agentFollowUps', { requestId, userMessage: message, messageId });
+}
 
 // Default timeout for client tool responses (5 minutes)
 // Increased from 60s to 5min to accommodate longer operations like CreateWorkspace
@@ -29,15 +99,15 @@ let publisherClient;
 
 if (connectionString) {
     logger.info(`Setting up Redis pub/sub for client tool callbacks on channel: ${clientToolCallbackChannel}`);
-
+    
     try {
         subscriptionClient = new Redis(connectionString);
         subscriptionClient.on('error', (error) => {
             logger.error(`Redis subscriptionClient error (clientToolCallbacks): ${error}`);
         });
-
+        
         subscriptionClient.on('connect', () => {
-            subscriptionClient.subscribe(clientToolCallbackChannel, clientToolHeartbeatChannel, (error) => {
+            subscriptionClient.subscribe(clientToolCallbackChannel, clientToolHeartbeatChannel, ackChannel, 'pendingUserMessages', 'agentFollowUps', (error) => {
                 if (error) {
                     logger.error(`Error subscribing to Redis client tool channels: ${error}`);
                 } else {
@@ -45,28 +115,12 @@ if (connectionString) {
                 }
             });
         });
-
-        subscriptionClient.on('message', (channel, message) => {
-            try {
-                if (channel === clientToolCallbackChannel) {
-                    const { toolCallbackId, result } = JSON.parse(message);
-                    logger.debug(`Received client tool callback via Redis: ${toolCallbackId}`);
-
-                    // Try to resolve it locally (will only work if this instance has the pending callback)
-                    resolveClientToolCallbackLocal(toolCallbackId, result);
-                } else if (channel === clientToolHeartbeatChannel) {
-                    const { toolCallbackId, requestId, ts } = JSON.parse(message);
-                    logger.debug(`Received client tool heartbeat via Redis: ${toolCallbackId}`);
-                    recordClientToolHeartbeatLocal(toolCallbackId, requestId, ts);
-                }
-            } catch (error) {
-                logger.error(`Error processing client tool message from Redis: ${error}`);
-            }
-        });
+        
+        subscriptionClient.on('message', handleMessage);
     } catch (error) {
         logger.error(`Redis connection error (clientToolCallbacks): ${error}`);
     }
-
+    
     try {
         publisherClient = new Redis(connectionString);
         publisherClient.on('error', (error) => {
@@ -111,12 +165,13 @@ function cleanupCallback(toolCallbackId, callback) {
     clearTimeout(callback.timeout);
     clearInterval(callback.heartbeatInterval);
     pendingCallbacks.delete(toolCallbackId);
+    callback.releaseAbort?.();
 }
 
 export function waitForClientToolResult(toolCallbackId, requestId, timeoutOrOptions = DEFAULT_TIMEOUT) {
     const options = normalizeWaitOptions(timeoutOrOptions);
 
-    return new Promise((resolve, reject) => {
+    const resultPromise = new Promise((resolve, reject) => {
         const createdAt = Date.now();
         const timeout = setTimeout(() => {
             const callback = pendingCallbacks.get(toolCallbackId);
@@ -191,8 +246,18 @@ export function waitForClientToolResult(toolCallbackId, requestId, timeoutOrOpti
             heartbeatCount: 0,
         });
 
+        const callback = pendingCallbacks.get(toolCallbackId);
+        callback.releaseAbort = registerAbortRequest(requestId, () =>
+            rejectClientToolCallbackLocal(toolCallbackId, new Error('Client tool request canceled; result unconfirmed. Check current state before retrying.')));
+        if (!pendingCallbacks.has(toolCallbackId)) callback.releaseAbort();
+
         logger.info(`Registered client tool callback: ${toolCallbackId} (requestId: ${requestId})`);
     });
+    // The caller publishes the marker before awaiting the result. Cancellation
+    // can reject during that IO; observe it immediately, while preserving the
+    // original rejection for the eventual caller.
+    resultPromise.catch(() => {});
+    return resultPromise;
 }
 
 /**
@@ -201,20 +266,26 @@ export function waitForClientToolResult(toolCallbackId, requestId, timeoutOrOpti
  * @param {object} result - The result from the client
  * @returns {boolean} True if callback was found and resolved
  */
-function resolveClientToolCallbackLocal(toolCallbackId, result) {
+function resolveClientToolCallbackLocal(toolCallbackId, result, requestId, executionId) {
+    pruneReceipts();
     const callback = pendingCallbacks.get(toolCallbackId);
-
+    
     if (!callback) {
-        // This is normal in a multi-instance setup - the callback might be on another instance
-        logger.debug(`No pending callback found for toolCallbackId: ${toolCallbackId} (may be on another instance)`);
-        return false;
+        const receipt = receipts.get(toolCallbackId);
+        return Boolean(receipt && receipt.requestId === requestId
+            && receipt.executionId === executionId && receipt.hash === resultHash(result));
     }
+    if (requestId && callback.requestId !== requestId) return false;
+    if (callback.executionId && callback.executionId !== executionId) return false;
+    receipts.set(toolCallbackId, {
+        requestId, executionId, hash: resultHash(result), expiresAt: Date.now() + RECEIPT_TTL_MS,
+    });
 
     logger.info(`Resolved client tool callback: ${toolCallbackId} (requestId: ${callback.requestId})`);
-
+    
     // Resolve the promise
     callback.resolve(result);
-
+    
     return true;
 }
 
@@ -225,23 +296,9 @@ function resolveClientToolCallbackLocal(toolCallbackId, result) {
  * @param {object} result - The result from the client
  * @returns {Promise<boolean>} True if callback was published/resolved
  */
-export async function resolveClientToolCallback(toolCallbackId, result) {
-    if (publisherClient) {
-        // Publish to Redis so all instances can try to resolve
-        try {
-            const message = JSON.stringify({ toolCallbackId, result });
-            logger.debug(`Publishing client tool callback to Redis: ${toolCallbackId}`);
-            await publisherClient.publish(clientToolCallbackChannel, message);
-            return true;
-        } catch (error) {
-            logger.error(`Error publishing client tool callback to Redis: ${error}`);
-            // Fall back to local resolution
-            return resolveClientToolCallbackLocal(toolCallbackId, result);
-        }
-    } else {
-        // No Redis, resolve locally
-        return resolveClientToolCallbackLocal(toolCallbackId, result);
-    }
+export async function resolveClientToolCallback(toolCallbackId, result, requestId, executionId) {
+    if (resolveClientToolCallbackLocal(toolCallbackId, result, requestId, executionId)) return true;
+    return publishAndConfirm(clientToolCallbackChannel, { toolCallbackId, result, requestId, executionId });
 }
 
 /**
@@ -252,21 +309,21 @@ export async function resolveClientToolCallback(toolCallbackId, result) {
  */
 function rejectClientToolCallbackLocal(toolCallbackId, error) {
     const callback = pendingCallbacks.get(toolCallbackId);
-
+    
     if (!callback) {
         logger.debug(`No pending callback found for toolCallbackId: ${toolCallbackId} (may be on another instance)`);
         return false;
     }
 
     logger.info(`Rejected client tool callback: ${toolCallbackId} (requestId: ${callback.requestId})`);
-
+    
     // Reject the promise
     callback.reject(error);
-
+    
     return true;
 }
 
-function recordClientToolHeartbeatLocal(toolCallbackId, requestId, ts = Date.now()) {
+function recordClientToolHeartbeatLocal(toolCallbackId, requestId, executionId) {
     const callback = pendingCallbacks.get(toolCallbackId);
 
     if (!callback) {
@@ -274,25 +331,30 @@ function recordClientToolHeartbeatLocal(toolCallbackId, requestId, ts = Date.now
         return false;
     }
 
-    callback.lastHeartbeatAt = Number.isFinite(ts) ? ts : Date.now();
+    if (callback.requestId !== requestId) return false;
+    if (callback.executionId && callback.executionId !== executionId) return false;
+    if (executionId) callback.executionId = executionId;
+    callback.lastHeartbeatAt = Date.now();
     callback.heartbeatCount = (callback.heartbeatCount || 0) + 1;
     return true;
 }
 
-export async function recordClientToolHeartbeat(toolCallbackId, requestId) {
-    if (publisherClient) {
-        try {
-            const message = JSON.stringify({ toolCallbackId, requestId, ts: Date.now() });
-            await publisherClient.publish(clientToolHeartbeatChannel, message);
-            return true;
-        } catch (error) {
-            logger.error(`Error publishing client tool heartbeat to Redis: ${error}`);
-            return recordClientToolHeartbeatLocal(toolCallbackId, requestId);
-        }
-    }
-
-    return recordClientToolHeartbeatLocal(toolCallbackId, requestId);
+export async function recordClientToolHeartbeat(toolCallbackId, requestId, executionId) {
+    if (recordClientToolHeartbeatLocal(toolCallbackId, requestId, executionId)) return true;
+    return publishAndConfirm(clientToolHeartbeatChannel, { toolCallbackId, requestId, executionId });
 }
+
+export function isClientToolAwaitingAcknowledgement(toolCallbackId) {
+    const callback = pendingCallbacks.get(toolCallbackId);
+    return Boolean(callback && !callback.heartbeatCount);
+}
+
+export const __testables = {
+    handleMessage,
+    setPublisher(client) { publisherClient = client; },
+    getReceiptCount() { pruneReceipts(); return receipts.size; },
+    getAcknowledgementCount() { return acknowledgements.size; },
+};
 
 /**
  * Reject a pending client tool callback with an error
@@ -302,25 +364,8 @@ export async function recordClientToolHeartbeat(toolCallbackId, requestId) {
  * @returns {Promise<boolean>} True if callback was published/rejected
  */
 export async function rejectClientToolCallback(toolCallbackId, error) {
-    if (publisherClient) {
-        // Publish to Redis so all instances can try to reject
-        try {
-            const message = JSON.stringify({
-                toolCallbackId,
-                result: { success: false, error: error.message || error.toString() }
-            });
-            logger.debug(`Publishing client tool callback rejection to Redis: ${toolCallbackId}`);
-            await publisherClient.publish(clientToolCallbackChannel, message);
-            return true;
-        } catch (publishError) {
-            logger.error(`Error publishing client tool callback rejection to Redis: ${publishError}`);
-            // Fall back to local rejection
-            return rejectClientToolCallbackLocal(toolCallbackId, error);
-        }
-    } else {
-        // No Redis, reject locally
-        return rejectClientToolCallbackLocal(toolCallbackId, error);
-    }
+    if (rejectClientToolCallbackLocal(toolCallbackId, error)) return true;
+    return publishAndConfirm(clientToolCallbackChannel, { toolCallbackId, rejection: error.message || String(error) });
 }
 
 /**
@@ -336,7 +381,7 @@ export function getPendingCallbackCount() {
 export function cleanupOldCallbacks(maxAgeMs = 120000) {
     const now = Date.now();
     let cleaned = 0;
-
+    
     for (const [id, callback] of pendingCallbacks.entries()) {
         if (now - callback.createdAt > maxAgeMs) {
             cleanupCallback(id, callback);
@@ -344,10 +389,10 @@ export function cleanupOldCallbacks(maxAgeMs = 120000) {
             cleaned++;
         }
     }
-
+    
     if (cleaned > 0) {
         logger.info(`Cleaned up ${cleaned} old client tool callbacks`);
     }
-
+    
     return cleaned;
 }

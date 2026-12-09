@@ -125,3 +125,26 @@ test.serial('messages are returned in insertion order', t => {
     const messages = drainPendingMessages('test-req-1');
     t.deepEqual(messages.map(m => m.message), ['first', 'second', 'third']);
 });
+
+import { queueUserMessage } from '../../../server/clientToolCallbacks.js';
+import { requestState, retainRequest } from '../../../server/requestState.js';
+
+test.serial('only a live loop accepts a follow-up, including after a lost acknowledgement', async t => {
+    const id = 'test-followup-owner';
+    t.false(await queueUserMessage(id, 'continue', 'draft-1'));
+    const release = retainRequest(id);
+    try {
+        t.false(await queueUserMessage(id, 'continue', 'draft-1'));
+        requestState[id].acceptsUserMessages = true;
+        t.true(await queueUserMessage(id, 'continue', 'draft-1'));
+        t.is(drainPendingMessages(id).length, 1);
+        t.true(await queueUserMessage(id, 'continue', 'draft-1'));
+        t.false(await queueUserMessage(id, 'different instruction', 'draft-1'));
+        t.false(hasPendingMessages(id));
+        requestState[id].canceled = true;
+        t.false(await queueUserMessage(id, 'new', 'draft-2'));
+    } finally {
+        clearPendingMessages(id);
+        release();
+    }
+});

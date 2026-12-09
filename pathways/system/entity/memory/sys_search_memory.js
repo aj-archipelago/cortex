@@ -1,68 +1,45 @@
-import { Prompt } from '../../../../server/prompt.js';
-import { callPathway } from '../../../../lib/pathwayTools.js';
-import { setvWithDoubleEncryption } from '../../../../lib/keyValueStorageClient.js';
+import { assistantMemory, editorScope } from '../../../../lib/assistantMemory.js';
+import { memoryQuery, memoryRows, searchNotes } from '../../../../lib/assistantMemoryRecords.js';
+
+export async function recall(args) {
+    const { archive, revision } = await assistantMemory().snapshot(args.contextId, args.contextKey);
+    const query = args.detailedInstructions ?? memoryQuery(args.chatHistory);
+    const offset = Number(args.offset || 0);
+    if (args.id) {
+        if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid memory offset.');
+        const row = memoryRows(archive).find((item) => item.id === args.id);
+        if (!row) return JSON.stringify({ revision, notes: [] });
+        return JSON.stringify({
+            revision,
+            notes: [
+                {
+                    id: row.id,
+                    section: row.section,
+                    date: row.date,
+                    content: row.content.slice(offset, offset + 1600),
+                },
+            ],
+            nextOffset: offset + 1600 < row.content.length ? offset + 1600 : null,
+        });
+    }
+    const notes = searchNotes(archive, query, args.section || 'memoryAll', args.order, offset);
+    return JSON.stringify({ revision, notes, nextOffset: notes.length === 8 ? offset + 8 : null });
+}
 
 export default {
-    prompt:
-        [
-            new Prompt({ 
-                messages: [
-                    {
-                        "role": "system",
-                        "content": "You are part of an AI entity named {{{aiName}}}. You are responsible for looking through your memories and finding information that is relevant to the conversation so your other parts can use it to respond.\n\nInstructions:\n- You will be given a section of your memory and the conversation history and asked to return any relevant information that you find. If you can predict the direction that the conversation is going, you can also return relevant information that you think will be needed in the near future.\n- IMPORTANT:Only return information found in the memory that you are given. Do not make up information. If it's not in the memory section, it doesn't exist.\n- Return the information in a concise format with no other commentary or dialogue.\n- If you don't find any relevant information in the memory section, return 'No relevant information found.'."
-                    },
-                    {
-                        "role": "user", 
-                        "content": "<MEMORY>\n{{{sectionMemory}}}\n</MEMORY>\n<CONVERSATION>\n{{{toJSON chatHistory}}}\n</CONVERSATION>\nAnalyze the current contents of this section of your memory and the conversation and return any information relevant for you to use in your response. Accuracy is critical. You must never make up or hallucinate information - if you don't see it in the memory, you must return 'No relevant information found.'"
-                    },
-                ]
-            }),
-        ],
-
     inputParameters: {
-        chatHistory: [{role: '', content: []}],
-        aiName: "Jarvis",
-        contextId: ``,
-        section: "memoryAll",
+        chatHistory: [{ role: '', content: [] }],
+        aiName: 'Jarvis',
+        contextId: '',
+        section: 'memoryAll',
         updateContext: false,
-        contextKey: ``
+        contextKey: '',
+        order: 'relevance',
+        offset: 0,
+        id: '',
+        entityId: '',
     },
     model: 'cortex-default-small-fast',
-    reasoningEffort: 'none',
-    useInputChunking: false,
     requestLoggingDisabled: true,
-    timeout: 300,
-    executePathway: async ({args, runAllPrompts}) => {
-
-        if (!args.section) {
-            return "Memory not searched - no section specified";
-        }
-
-        let sectionMemory;
-        let result = "";
-        if (args.section === "memoryAll") {
-            // Search all sections in parallel
-            const sections = ["memorySelf", "memoryUser", "memoryDirectives", "memoryTopics"];
-            const memories = await Promise.all(
-                sections.map(section => 
-                    callPathway("sys_search_memory", {...args, section})
-                )
-            );
-            // Combine all memories with section headers
-            result = sections.map((section, i) => 
-                `=== ${section} ===\n${memories[i]}`
-            ).join('\n\n');
-            result = `${result}\n\nThe last time you spoke to the user was ${new Date().toISOString()}.`;
-
-        } else {
-            sectionMemory = await callPathway("sys_read_memory", {contextId: args.contextId, section: args.section, stripMetadata: (args.section !== 'memoryTopics'), contextKey: args.contextKey}); 
-            result = await runAllPrompts({...args, sectionMemory});
-        }
-
-        if (args.updateContext) {
-            await setvWithDoubleEncryption(`${args.contextId}-memoryContext`, result, args.contextKey);
-        }   
-
-        return result;
-    }
-}
+    resolver: async (_parent, args) => recall({ ...args, contextId: await editorScope(args) }),
+};

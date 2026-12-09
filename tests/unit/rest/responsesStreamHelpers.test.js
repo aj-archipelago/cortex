@@ -26,18 +26,19 @@ test('normalizeResponseOutputText extracts text from output_text and content var
   t.is(normalizeResponseOutputText(responsePayload), 'Hello world');
 });
 
-test('normalizeUsage handles Gemini usage metadata fields', (t) => {
-  t.deepEqual(normalizeUsage({
-    promptTokenCount: 100,
-    candidatesTokenCount: 12,
-    totalTokenCount: 112,
-    cachedContentTokenCount: 20,
-  }), {
-    input_tokens: 100,
-    output_tokens: 12,
-    total_tokens: 112,
-    cache_read_input_tokens: 20,
-  });
+test('Gemini normalization splits reads, tool input and thinking once across both paths', t => {
+  const raw = {
+    promptTokenCount: 100, toolUsePromptTokenCount: 3, cachedContentTokenCount: 20,
+    candidatesTokenCount: 12, thoughtsTokenCount: 8, totalTokenCount: 123,
+  };
+  const expected = { input_tokens: 83, output_tokens: 20, total_tokens: 123, cache_read_input_tokens: 20 };
+  t.deepEqual(normalizeUsage(raw), expected);
+  t.deepEqual(normalizeUsage(expected), expected);
+  const resolver = { pathwayResultData: {} };
+  PathwayResolver.prototype.captureStreamUsage.call(resolver, JSON.stringify({ usageMetadata: raw }));
+  t.deepEqual(resolver.pathwayResultData.usage, [expected]);
+  t.deepEqual(normalizeUsage({ prompt_token_count: 100, cached_content_token_count: 20, thoughts_token_count: 5 }),
+    { input_tokens: 80, cache_read_input_tokens: 20, output_tokens: 5, total_tokens: 105 });
 });
 
 test('normalizeUsage separates OpenAI cached input details from billable input', (t) => {

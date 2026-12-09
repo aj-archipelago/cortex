@@ -3,16 +3,19 @@
 import logger from '../../../../lib/logger.js';
 import { config } from '../../../../config.js';
 import { getSearchResultId } from '../../../../lib/util.js';
+import { createBrowserService, browserErrorCode, archiveViewerNotice, archiveDocumentGuidance } from '../../../../lib/browserService.js';
+
+const fetchBrowserPage = createBrowserService({ warn: details => logger.warn(JSON.stringify(details)), info: details => logger.info(JSON.stringify(details)) });
 
 export default {
     prompt: [],
     timeout: 300,
-    toolDefinition: { 
+    toolDefinition: {
         type: "function",
         icon: "🌍",
         function: {
             name: "FetchWebPageContent",
-            description: "This tool allows you to fetch and extract the text content and a screenshot if requested from any webpage. Use this when you need to analyze or understand the content of a specific webpage.",
+            description: `Fetch text and optionally a screenshot from a public HTTP or HTTPS webpage on port 80 or 443. HTTPS pages must have a valid certificate. Private networks, local files, sign-in sessions, and internal services are unavailable. If a page cannot be fetched, explain the error; do not bypass these restrictions. ${archiveDocumentGuidance}`,
             parameters: {
                 type: "object",
                 properties: {
@@ -42,31 +45,30 @@ export default {
         }
 
         try {
-            // Construct the full URL for the browser service
-            const scrapeUrl = `${browserServiceUrl}/api/scrape?url=${encodeURIComponent(args.url)}`;
-            
-            // Call the browser service
-            const response = await fetch(scrapeUrl);
-            if (!response.ok) {
-                throw new Error(`Browser service returned error: ${response.status} ${response.statusText}`);
-            }
+            const data = await fetchBrowserPage(args, {
+                requestId: resolver.requestId,
+                baseUrl: browserServiceUrl,
+                resourceId: config.get('browserServiceResourceId'),
+                jinaApiKey: config.get('jinaApiKey'),
+            });
 
-            const data = await response.json();
-            
             // Create a result object with the scraped content
             const result = {
                 searchResultId: getSearchResultId(),
                 title: "Webpage Content",
                 url: data.url,
                 content: data.text,
+                documentNotice: archiveViewerNotice(data.text),
+                error: data.error || undefined,
+                source: data.source || 'browser',
                 screenshot: args.takeScreenshot ? data.screenshot_base64 : undefined
             };
 
             resolver.tool = JSON.stringify({ toolUsed: "WebPageContent" });
             return JSON.stringify({ _type: "SearchResponse", value: [result] });
         } catch (e) {
-            logger.error(`Error in browser tool: ${e}`);
+            logger.error(`Error in browser tool: ${browserErrorCode(e)}`);
             throw e;
         }
     }
-}; 
+};

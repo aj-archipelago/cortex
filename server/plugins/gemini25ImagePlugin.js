@@ -8,9 +8,26 @@ class Gemini25ImagePlugin extends Gemini15VisionPlugin {
         super(pathway, model);
     }
 
+    // Image models and the Gemini 3 plugins built on this class do not take the
+    // Gemini 2.5 thinkingBudget mapping (Gemini 3 uses thinkingLevel). Image
+    // models do not use explicit context caching; Gemini3ReasoningVisionPlugin
+    // turns it back on.
+    usesGemini25ThinkingBudget() {
+        return false;
+    }
+
+    supportsExplicitContextCache() {
+        return false;
+    }
+
     // Override getRequestParameters to add Gemini 2.5 specific response_modalities support
     getRequestParameters(text, parameters, prompt, cortexRequest) {
         const baseParameters = super.getRequestParameters(text, parameters, prompt, cortexRequest);
+        if (this.model.omitSamplingParameters) {
+            for (const key of ["temperature", "topP", "top_p", "topK", "top_k", "seed", "logprobs", "responseLogprobs"]) {
+                delete baseParameters.generationConfig[key];
+            }
+        }
         
         // Add Gemini 2.5 specific response_modalities support
         let responseModalities = parameters?.response_modalities;

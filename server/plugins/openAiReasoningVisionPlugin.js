@@ -1,3 +1,4 @@
+import { getDefaultReasoningEffort, resolveReasoningEffort } from '../../lib/reasoningEffort.js';
 import OpenAIVisionPlugin from './openAiVisionPlugin.js';
 
 class OpenAIReasoningVisionPlugin extends OpenAIVisionPlugin {
@@ -29,17 +30,11 @@ class OpenAIReasoningVisionPlugin extends OpenAIVisionPlugin {
         requestParameters.max_completion_tokens = maxTokens ? Math.min(maxTokens, modelMaxReturnTokens) : modelMaxReturnTokens;
         requestParameters.temperature = 1;
 
-        const reasoningEffort = parameters.reasoningEffort || this.promptParameters.reasoningEffort;
+        const reasoningEffort = parameters.reasoningEffort || this.promptParameters.reasoningEffort || getDefaultReasoningEffort(this.model);
         if (reasoningEffort) {
-            const effort = reasoningEffort.toLowerCase();
-            const effortMap = this.model.reasoningEffortMap;
-            if (effortMap && effortMap[effort]) {
-                requestParameters.reasoning_effort = effortMap[effort];
-            } else if (['none', 'low', 'medium', 'high', 'xhigh'].includes(effort)) {
-                requestParameters.reasoning_effort = effort;
-            } else {
-                requestParameters.reasoning_effort = 'low';
-            }
+            const effortModel = this.model.reasoningEffortMap || this.model.metadata?.supportedReasoningEfforts
+                ? this.model : { supportedReasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'] };
+            requestParameters.reasoning_effort = resolveReasoningEffort(effortModel, reasoningEffort.toLowerCase()) || 'low';
         }
         
         if (this.promptParameters.responseFormat) {

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { copyCheckpointBlob } from './workspace_blob_copy.js';
 import { inventoryFromMetadata } from '../../../../../helper-apps/cortex-workspace/lib/checkpoint_inventory.js';
 
 export function checkpointReduction(baseline, previous, candidate) {
@@ -110,16 +111,13 @@ export async function publishWorkspaceCheckpoint({
             // concurrent publishers. Failure to preserve it blocks publication.
             const snapshot = await current.createSnapshot({ conditions: { ifMatch: baseline.etag } });
             if (!snapshot.snapshot) throw new Error('Workspace backup snapshot was not created');
-            await previous.syncUploadFromURL(await readUrl(currentPath), {
-                sourceConditions: { ifMatch: baseline.etag }, metadata: baseline.metadata, tags: {},
-            });
+            await copyCheckpointBlob(previous, await readUrl(currentPath), baseline, {
+                conditions: prior ? { ifMatch: prior.etag } : { ifNoneMatch: '*' },
+            }, beforePublish);
         }
-        const result = await current.syncUploadFromURL(await readUrl(candidatePath), {
+        const result = await copyCheckpointBlob(current, await readUrl(candidatePath), verified, {
             conditions: baseline ? { ifMatch: baseline.etag } : { ifNoneMatch: '*' },
-            sourceConditions: { ifMatch: verified.etag },
-            metadata: verified.metadata,
-            tags: {},
-        });
+        }, beforePublish);
         published = true;
         return { ...uploaded, blobPath: currentPath, previousBlobPath: baseline ? previousPath : null,
             sizeBytes: verified.contentLength, etag: result.etag, inventory };

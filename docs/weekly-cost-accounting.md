@@ -29,3 +29,11 @@ loss of outage debits remain unchanged. Missing-usage warnings and budget-storag
 degradation are separate events. The dashboard's fallback count now reflects
 pricing fallbacks for reported usage; historical synthetic debits remain in the
 current counters until their normal weekly reset. Upgrades do not reset counters or reconcile historical charges.
+
+## Gemini Argon and Carbon cache pricing
+
+Cortex uses the configured global Vertex list prices. Starting January 12, 2027 (UTC), one million ordinary input tokens cost $4, cache writes $5, and cache reads $0.20. The counts are separate. Output includes thinking tokens at $20 per million. Account-specific credits, including Google's 2026 promotion, are reconciled in Cloud Billing.
+
+Vertex currently reports read tokens inside the prompt count. Its published response schema omits the number of implicit cache writes. After the pricing change, when a response omits that count, the weekly limit charges the known input amount and flags the debit as incomplete through its existing pricing-fallback indicator. Only a measured write bucket incurs the premium. The usage portal and offline log report show the known subtotal as partial. A reported zero or a successful native generation with caching explicitly off and no hits has no write premium.
+
+At these prices, each million cache writes adds $1 and each million reads saves $3.80 compared with ordinary input. A workload breaks even at roughly 263,158 read tokens per million writes. Count tokens by workload when deciding whether to send `cacheControl.mode` set to `off` from January 12.

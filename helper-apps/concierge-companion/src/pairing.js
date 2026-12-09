@@ -16,6 +16,8 @@ export function pairedConfiguration(previous, pending, result, addition) {
         relayUrl: pending.relayUrl,
         token: result.token,
         deviceId: result.deviceId,
+        ...(sameSite && result.reused === true && previous.deviceId === result.deviceId && previous.desktopGrant
+            ? { desktopGrant: previous.desktopGrant } : {}),
         account: String(result.account || '').slice(0, 200),
         servers: addition
             ? validateServers([
@@ -80,6 +82,8 @@ export async function inspectHandoff(value, { request, development = false }) {
         throw new Error('Invalid setup response');
     let server;
     if (data.intent.kind === 'server') {
+        if (!['streamable-http', 'sse'].includes(data.intent.type))
+            throw new Error('Invalid connector type');
         server = validateServers([
             {
                 id: crypto.randomUUID(),

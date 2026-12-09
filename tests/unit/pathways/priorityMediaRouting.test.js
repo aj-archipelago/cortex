@@ -11,13 +11,26 @@ import lyria from "../../../pathways/music_lyria35.js";
 const catalog = JSON.parse(fs.readFileSync(new URL("../../../config/default.example.json", import.meta.url)));
 // Public provider contracts captured during the integration audit, with version IDs.
 const schemas = JSON.parse(fs.readFileSync(new URL("../../fixtures/priority-replicate-schemas.json", import.meta.url)));
+Object.assign(schemas, JSON.parse(fs.readFileSync(new URL("../../fixtures/december-media-schemas.json", import.meta.url))));
 const definitions = { media_replicate: mediaReplicate, video_gemini_omni: omni, music_lyria35: lyria };
 const endpoints = Object.fromEntries(Object.entries(catalog.models).map(([name, model]) => [name, {
     ...model, name, endpoints: model.endpoints || [{ url: model.url }],
 }]));
 const config = { get: key => key === "defaultModelName" ? "replicate-qwen-image-3-pro" : {} };
 const image = "https://example.com/reference.png";
+const video = "https://example.com/video.mp4";
+const audio = "https://example.com/voice.wav";
 const cases = [
+    ["replicate-minimax-h3", {}, video],
+    ["replicate-minimax-h3-lite", {}, video],
+    ["replicate-minimax-h3-highspeed", {}, video],
+    ["replicate-kling-v4.0", {}, video],
+    ["replicate-kling-v4-flash", {}, video],
+    ["replicate-gpt-image-2.6-flare", { outputFormat: "gif" }, ["https://example.com/image.gif"]],
+    ["replicate-gpt-image-2.6-sunburst", { outputFormat: "svg" }, ["https://example.com/image.svg"]],
+    ["replicate-ideogram-4-6-precise-edit", { inputImages: [image] }, [image]],
+    ["replicate-p-video-2-pro-lipsync", { inputVideos: [video], inputAudio: [audio], text: "" }, video],
+    ["replicate-gemini-omni-1.2-flash", {}, video],
     ["replicate-seedance-2.5", {}, "https://example.com/video.mp4"],
     ["replicate-ltx-2.5-fast", {}, "https://example.com/video.mp4"],
     ["replicate-qwen-image-3-pro", {}, "https://example.com/image.png"],
@@ -79,6 +92,8 @@ for (const [id, settings, output] of cases) {
         t.is(calls, 1);
         t.deepEqual(JSON.parse(result.output_text).output, output);
         t.true(result.artifacts.length > 0);
+        if (id === "replicate-gpt-image-2.6-flare") t.is(result.artifacts[0].mimeType, "image/gif");
+        if (id === "replicate-gpt-image-2.6-sunburst") t.is(result.artifacts[0].mimeType, "image/svg+xml");
     });
 }
 
@@ -107,11 +122,19 @@ for (const [id, settings] of cases) {
             outputFormat: metadata.availableOutputFormats,
             ...Object.fromEntries((metadata.mediaControls || []).filter(control => control.options).map(control => [control.key, control.options.map(option => option.value)])),
         };
+        for (const control of metadata.mediaControls || []) {
+            if (control.type === "number") lists[control.key] = [control.min, control.max];
+        }
         // Modes needing references are exercised with minimal valid inputs.
         for (const [key, values] of Object.entries(lists)) {
             for (const value of values || []) {
                 const overrides = { ...settings, [key]: value };
                 if (id === "replicate-seedream-5-pro" && ["1.5K", "auto"].includes(value)) Object.assign(overrides, { layerDecomposition: true, inputImages: [image] });
+                if (key === "videoReferenceType" && value === "base") overrides.inputVideos = [video];
+                if (id.startsWith("replicate-gpt-image-2.6-") && ["background", "numberResults"].includes(key)) overrides.outputFormat = "png";
+                if (key === "svgModel") overrides.outputFormat = "svg";
+                if (["frameCount", "frameDurationMs"].includes(key)) overrides.outputFormat = "gif";
+                if (key === "outputCompression") overrides.outputFormat = "webp";
                 if (key === "generationMode" && value !== "generate") overrides.inputVideos = ["https://example.com/source.mp4"];
                 const { plugin, args, request } = route(id, overrides);
                 const input = plugin.getRequestParameters(args.text, args, { prompt: "{{{text}}}" }).input;
@@ -148,10 +171,34 @@ test("Lyria 3.5 retains its dedicated endpoint and requested WAV format through 
     t.is(input.input.length, 2);
 });
 
-test("H3 remains blocked on the direct shared route instead of falling back to Qwen", t => {
-    const { resolver, plugin, args } = route("replicate-minimax-h3");
-    t.is(resolver.modelName, "replicate-minimax-h3");
-    t.throws(() => plugin.getRequestParameters(args.text, args, { prompt: "{{{text}}}" }), { message: /published Replicate API schema/ });
+test("explicit mask and middle-frame roles survive the shared GraphQL mapper", t => {
+    const outgoing = (id, settings) => {
+        const { plugin, args } = route(id, settings);
+        return plugin.getRequestParameters(args.text, args, { prompt: "{{{text}}}" }).input;
+    };
+    const images = ["source.png", "guide.png", "mask.png"].map(name => "https://example.com/" + name);
+    const edit = outgoing("replicate-ideogram-4-6-precise-edit", {
+        inputImages: images, inputImageRoles: ["reference", "mask", "source"], contextWindow: "16,32,528,544",
+    });
+    t.is(edit.image, images[2]);
+    t.is(edit.mask, images[1]);
+    t.deepEqual(edit.reference_images, [images[0]]);
+    t.is(edit.context_window, "16,32,528,544");
+    const kling = outgoing("replicate-kling-v4.0", {
+        inputImages: images, inputImageRoles: ["middle_frame", "reference", "middle_frame"],
+        inputVideos: [video, "https://example.com/guide.mp4"], videoReferenceType: "base",
+    });
+    t.deepEqual(kling.middle_images, [images[0], images[2]]);
+    t.deepEqual(kling.reference_images, [images[1]]);
+    t.is(kling.base_video, video);
+    t.deepEqual(kling.reference_videos, ["https://example.com/guide.mp4"]);
+    t.false(Object.hasOwn(kling, "duration"));
+    const gif = outgoing("replicate-gpt-image-2.6-flare", {
+        complexity: "low", outputFormat: "gif", frameCount: 4, frameDurationMs: 90,
+    });
+    t.is(gif.complexity, "low");
+    t.is(gif.frame_count, 4);
+    t.is(gif.frame_duration_ms, 90);
 });
 
 test("omitted audio toggle does not override provider defaults; explicit false is preserved", t => {

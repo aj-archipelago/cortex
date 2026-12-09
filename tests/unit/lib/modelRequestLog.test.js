@@ -129,3 +129,8 @@ test('buildProviderStreamEventLog formats raw stream events as structured events
         data: '{"usage":{"input_tokens":10}}',
     });
 });
+
+test('Gemini transport streaming overrides absent payload stream flag', t => {
+    const result = buildModelRequestLogBase({ url: 'https://example.test:443/streamGenerateContent', data: { contents: [] }, axiosConfigObj: { responseType: 'stream' }, traceFields: { rootRequestId: 'root', round: 2, trafficClass: 'chat' } });
+    t.true(result.stream); t.is(result.rootRequestId, 'root'); t.is(result.round, 2); t.is(result.trafficClass, 'chat');
+});

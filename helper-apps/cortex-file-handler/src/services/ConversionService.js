@@ -5,7 +5,7 @@ import { createReadStream, createWriteStream } from "fs";
 import { pipeline } from "stream/promises";
 import axios from "axios";
 import FormData from "form-data";
-import XLSX from "xlsx";
+import XLSX from "../utils/xlsx.js";
 import { CONVERTED_EXTENSIONS } from "../constants.js";
 import { v4 as uuidv4 } from "uuid";
 import { sanitizeFilename, generateShortId } from "../utils/filenameUtils.js";
@@ -54,11 +54,7 @@ export class ConversionService {
    * @returns {Promise<{convertedPath: string, convertedName: string, converted: boolean}>}
    */
   async convertFile(filePath, originalUrl = null, forceConversion = false) {
-    this.context.log("Converting file:", {
-      filePath,
-      originalUrl,
-      forceConversion,
-    });
+    this.context.log("Converting file", { forceConversion });
 
     // Clean the file path by removing any query parameters
     const cleanFilePath = sanitizeFilename(filePath.split("?")[0]);
@@ -92,7 +88,7 @@ export class ConversionService {
       this.context.log("No conversion needed for this file type");
       return { converted: false };
     } catch (error) {
-      this.context.log("Error in convertFile:", error);
+      this.context.log("Error in convertFile");
       // Clean up temp directory on error
       await fs.rm(tempDir, { recursive: true, force: true });
       throw error;
@@ -136,7 +132,6 @@ export class ConversionService {
       this.context.log("Conversion needed - missing URLs:", {
         primaryExists: primaryExists.valid,
         gcsExists,
-        convertedInfo,
       });
     } else {
       needsConversion = true;
@@ -205,7 +200,7 @@ export class ConversionService {
 
         return { ...fileInfo, converted: convertedFileInfo };
       } catch (error) {
-        this.context.log("Error ensuring converted version:", error);
+        this.context.log("Error ensuring converted version");
         // Don't return partial conversion results
         return fileInfo;
       }
@@ -252,7 +247,7 @@ export class ConversionService {
           };
         }
       } catch (error) {
-        this.context.log("PDF conversion failed, falling back to markdown:", error.message);
+        this.context.log("PDF conversion failed, falling back to markdown");
       }
     } else {
       this.context.log("PDF service not configured - using markdown conversion");
@@ -292,7 +287,7 @@ export class ConversionService {
         throw new Error("DOC_TO_PDF_SERVICE_URL is not configured");
       }
 
-      this.context.log("Converting to PDF via service:", pdfServiceUrl);
+      this.context.log("Converting to PDF via service");
 
       // Create form data with file stream
       const form = new FormData();
@@ -320,11 +315,11 @@ export class ConversionService {
 
       await pipeline(response.data, writer);
 
-      this.context.log("PDF conversion successful:", pdfPath);
+      this.context.log("PDF conversion successful");
       return pdfPath;
 
     } catch (error) {
-      this.context.log("PDF conversion error:", error.message);
+      this.context.log("PDF conversion error");
       throw error;
     }
   }
@@ -339,7 +334,7 @@ export class ConversionService {
       const response = await axios.get(apiUrl);
       return response.data.markdown || "";
     } catch (err) {
-      this.context.log("Error converting to markdown:", err);
+      this.context.log("Error converting to markdown");
       throw err;
     }
   }
@@ -408,7 +403,7 @@ export class ConversionService {
           await fs.unlink(file);
         }
       } catch (err) {
-        this.context.log("Error cleaning up temp file:", err);
+        this.context.log("Error cleaning up temp file");
       }
     }
   }

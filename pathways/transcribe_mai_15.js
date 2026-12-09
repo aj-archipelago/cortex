@@ -1,5 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { registerAbortRequest } from "../server/requestState.js";
 import logger from "../lib/logger.js";
 import { publishRequestProgress } from "../lib/redisSubscription.js";
 import {
@@ -9,6 +11,12 @@ import {
   markCompletedForCleanUp,
 } from "../lib/fileUtils.js";
 
+import {
+  extractMaiWords,
+  formatMaiWordResult,
+} from "./shared/transcribe_mai/words.js";
+
+export const MAI_TRANSCRIBE_2_MODEL = "MAI-Transcribe-2";
 export const MAI_TRANSCRIBE_15_MODEL = "mai-transcribe-1.5";
 
 const DEFAULT_REGION = "eastus";
@@ -44,11 +52,23 @@ function normalizeLanguage(language) {
   return normalized;
 }
 
-export function buildMaiDefinition(language, model = MAI_TRANSCRIBE_15_MODEL) {
+export function buildMaiDefinition(
+  language,
+  model = MAI_TRANSCRIBE_15_MODEL,
+  wordTimestamps = false,
+) {
   const definition = {
     enhancedMode: {
       enabled: true,
       model,
+      ...(model === MAI_TRANSCRIBE_2_MODEL
+        ? {
+            modelOptions: {
+              transcribeStyle: "verbatim",
+              ...(wordTimestamps ? { timestamps: "word" } : {}),
+            },
+          }
+        : {}),
     },
   };
   const normalizedLanguage = normalizeLanguage(language);
@@ -63,7 +83,8 @@ function getMaiTranscribeUrl() {
     return process.env.AZURE_SPEECH_TRANSCRIBE_URL;
   }
   const region = process.env.AZURE_SPEECH_REGION || DEFAULT_REGION;
-  const apiVersion = process.env.AZURE_SPEECH_API_VERSION || DEFAULT_API_VERSION;
+  const apiVersion =
+    process.env.AZURE_SPEECH_API_VERSION || DEFAULT_API_VERSION;
   return `https://${region}.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=${apiVersion}`;
 }
 
@@ -131,17 +152,33 @@ export function formatMaiResult(
   return text;
 }
 
-async function callMaiTranscribe(localPath, { language, signal }) {
+export async function callMaiTranscribe(
+  localPath,
+  { language, signal, model, wordTimestamps },
+) {
   const key = getMaiSpeechKey();
   if (!key) {
     throw new Error("AZURE_SPEECH_KEY is required for MAI transcription");
   }
 
+  signal?.throwIfAborted();
   const audio = await fs.readFile(localPath);
+  if (!audio.length) throw new Error("MAI audio input is empty; check or convert the source media.");
+  if (/^\s*(?:<!doctype html|<html|<Error[ >])/i.test(audio.subarray(0, 128).toString())) {
+    throw new Error("MAI received an error document instead of audio; renew the source media URL.");
+  }
+  const mimeType = ({ ".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac",
+    ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".mp4": "video/mp4", ".webm": "audio/webm" })[path.extname(localPath).toLowerCase()]
+    || (audio.subarray(0, 3).toString() === "ID3" ? "audio/mpeg" : "application/octet-stream");
   const form = new FormData();
-  form.append("audio", new Blob([audio]), path.basename(localPath));
-  form.append("definition", buildMaiDefinition(language));
+  form.append("audio", new Blob([audio], { type: mimeType }), path.basename(localPath));
+  form.append(
+    "definition",
+    buildMaiDefinition(language, model, wordTimestamps),
+  );
 
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+  signal?.throwIfAborted();
   const response = await fetch(getMaiTranscribeUrl(), {
     method: "POST",
     headers: {
@@ -152,6 +189,7 @@ async function callMaiTranscribe(localPath, { language, signal }) {
   });
 
   const bodyText = await response.text();
+  signal?.throwIfAborted();
   let body;
   try {
     body = bodyText ? JSON.parse(bodyText) : {};
@@ -159,25 +197,40 @@ async function callMaiTranscribe(localPath, { language, signal }) {
     body = { raw: bodyText };
   }
 
+  if (response.status === 429 && attempt < 2) {
+    const retryAfter = response.headers.get("retry-after");
+    const seconds = retryAfter === null ? NaN : Number(retryAfter);
+    const requestedMs = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+    const waitMs = Number.isFinite(requestedMs) ? Math.max(0, requestedMs) : 1000 * (attempt + 1);
+    // A longer provider wait belongs to the caller's retry policy, not a
+    // tight retry loop. The original chunk timeout also bounds this wait.
+    if (waitMs <= 30000) {
+      await delay(waitMs, undefined, { signal });
+      continue;
+    }
+  }
+
   if (!response.ok) {
     const detail =
       body?.error?.message ||
       body?.message ||
       (typeof body?.raw === "string" ? body.raw : bodyText);
-    throw new Error(
+    throw Object.assign(new Error(
       `MAI transcription failed (${response.status}): ${String(detail).slice(0, 1000)}`,
-    );
+    ), { status: response.status, code: body?.error?.code });
   }
 
   return body;
+  }
 }
 
-function withTimeout(label, fn, timeoutMs = DEFAULT_TIMEOUT_MS) {
+function withTimeout(label, fn, timeoutMs = DEFAULT_TIMEOUT_MS, parentSignal) {
   const ctrl = new AbortController();
   const timeout = setTimeout(() => ctrl.abort(), timeoutMs);
-  return fn(ctrl.signal)
+  return fn(parentSignal ? AbortSignal.any([parentSignal, ctrl.signal]) : ctrl.signal)
     .catch((error) => {
-      if (error?.name === "AbortError") {
+      if (parentSignal?.aborted) throw parentSignal.reason;
+      if (ctrl.signal.aborted) {
         throw new Error(`${label} timed out after ${timeoutMs}ms`);
       }
       throw error;
@@ -228,107 +281,153 @@ export function normalizeMaiChunk(chunk, index) {
   const c = chunk || {};
   const offset = Number(c.offset ?? c.start ?? fallbackOffset);
   return {
-    url: getPreferredChunkUrl(
-      c.url,
-      c.downloadUrl,
-      c.signedUrl,
-      c.uri,
-      c.gcs,
-    ),
+    url: getPreferredChunkUrl(c.url, c.downloadUrl, c.signedUrl, c.uri, c.gcs),
     offsetSeconds: Number.isFinite(offset) ? offset : fallbackOffset,
   };
 }
 
-const transcribeMai15 = {
-  prompt: "{{text}}",
-  model: "oai-whisper",
-  inputParameters: {
-    file: "",
-    language: "",
-    responseFormat: "text",
-    wordTimestamped: false,
-    highlightWords: false,
-    maxLineWidth: 0,
-    maxLineCount: 0,
-    maxWordsPerLine: 0,
-    contextId: "",
-  },
-  timeout: 3600,
-  executePathway: async function ({ args, resolver }) {
-    const {
-      file,
-      language,
-      responseFormat = "text",
-      wordTimestamped = false,
-      contextId = null,
-    } = args || {};
+export function createMaiTranscriptionPathway(model = MAI_TRANSCRIBE_15_MODEL) {
+  const nativeWords = model === MAI_TRANSCRIBE_2_MODEL;
+  const logPrefix = nativeWords ? "mai-2" : "mai-1.5";
+  return {
+    prompt: "{{text}}",
+    model: "oai-whisper",
+    inputParameters: {
+      file: "",
+      language: "",
+      responseFormat: "text",
+      wordTimestamped: false,
+      highlightWords: false,
+      maxLineWidth: 0,
+      maxLineCount: 0,
+      maxWordsPerLine: 0,
+      contextId: "",
+    },
+    timeout: 3600,
+    enableDuplicateRequests: false,
 
-    if (!file) throw new Error("file is required");
+    executePathway: async function ({ args, resolver }) {
+      const {
+        file,
+        language,
+        responseFormat = "text",
+        wordTimestamped = false,
+        contextId = null,
+      } = args || {};
 
-    const { requestId } = resolver || {};
-    const downloadedPaths = [];
-    const allPhrases = [];
-    const allText = [];
+      if (!file) throw new Error("file is required");
 
-    try {
-      const chunks = (await getMediaChunks(file, requestId, contextId)).map(
-        normalizeMaiChunk,
-      );
-      if (!chunks.length) {
-        throw new Error("Media helper returned no chunks for MAI transcription");
-      }
-      chunks.forEach((chunk) => assertFetchableChunkUrl(chunk.url));
+      const { requestId } = resolver || {};
+      const cancellation = new AbortController();
+      const abort = () => cancellation.abort(new Error("MAI transcription canceled"));
+      const releases = [...new Set([requestId, resolver?.rootRequestId].filter(Boolean))]
+        .map(id => registerAbortRequest(id, abort));
+      if (resolver?.isCanceled?.()) abort();
+      const downloadedPaths = [];
+      const allPhrases = [];
+      const allText = [];
+      const allWords = [];
+      const timed =
+        nativeWords &&
+        (wordTimestamped ||
+          ["vtt", "srt", "json"].includes(
+            String(responseFormat || "text").toLowerCase(),
+          ));
 
-      const markProgress = createProgressReporter(requestId, chunks.length + 1);
-      markProgress();
-
-      logger.info(
-        `[mai-1.5] processing ${chunks.length} chunk(s) with ${MAI_TRANSCRIBE_15_MODEL}`,
-      );
-
-      for (let i = 0; i < chunks.length; i += 1) {
-        const chunk = chunks[i];
-        const localPath = await downloadFile(chunk.url);
-        downloadedPaths.push(localPath);
-
-        const result = await withTimeout(
-          `MAI chunk ${i + 1}/${chunks.length}`,
-          (signal) => callMaiTranscribe(localPath, { language, signal }),
+      try {
+        cancellation.signal.throwIfAborted();
+        const chunks = (await getMediaChunks(file, requestId, contextId)).map(
+          normalizeMaiChunk,
         );
-
-        const text = extractMaiText(result);
-        if (text) allText.push(text);
-
-        const offsetMs = Math.round(chunk.offsetSeconds * 1000);
-        for (const phrase of result?.phrases || []) {
-          allPhrases.push({
-            ...phrase,
-            offsetMilliseconds:
-              (Number(phrase.offsetMilliseconds) || 0) + offsetMs,
-          });
+        if (!chunks.length) {
+          throw new Error(
+            "Media helper returned no chunks for MAI transcription",
+          );
         }
+        chunks.forEach((chunk) => {
+          assertFetchableChunkUrl(chunk.url);
+          if (
+            nativeWords &&
+            (!Number.isFinite(chunk.offsetSeconds) || chunk.offsetSeconds < 0)
+          )
+            throw new Error("Invalid MAI transcription chunk offset");
+        });
 
-        logger.info(
-          `[mai-1.5] chunk ${i + 1}/${chunks.length}: ${text.split(/\s+/).filter(Boolean).length} words`,
+        const markProgress = createProgressReporter(
+          requestId,
+          chunks.length + 1,
         );
         markProgress();
-      }
 
-      return formatMaiResult(
-        {
-          text: allText.join(" ").replace(/\s+/g, " ").trim(),
-          phrases: allPhrases,
-        },
-        responseFormat,
-        wordTimestamped,
-      );
-    } finally {
-      for (const localPath of downloadedPaths) {
-        await deleteTempPath(localPath).catch(() => {});
-      }
-      await markCompletedForCleanUp(requestId, contextId);
-    }
-  },
-};
+        logger.info(
+          `[${logPrefix}] processing ${chunks.length} chunk(s) with ${model}`,
+        );
 
-export default transcribeMai15;
+        for (let i = 0; i < chunks.length; i += 1) {
+          cancellation.signal.throwIfAborted();
+          const chunk = chunks[i];
+          const localPath = await downloadFile(chunk.url);
+          downloadedPaths.push(localPath);
+
+          const result = await withTimeout(
+            `MAI chunk ${i + 1}/${chunks.length}`,
+            (signal) =>
+              callMaiTranscribe(localPath, {
+                language,
+                signal,
+                model,
+                wordTimestamps: timed,
+              }),
+            DEFAULT_TIMEOUT_MS,
+            cancellation.signal,
+          );
+
+          const text = extractMaiText(result);
+          if (text) allText.push(text);
+          if (timed)
+            allWords.push(...extractMaiWords(result, chunk.offsetSeconds));
+
+          const offsetMs = Math.round(chunk.offsetSeconds * 1000);
+          for (const phrase of result?.phrases || []) {
+            allPhrases.push({
+              ...phrase,
+              offsetMilliseconds:
+                (Number(phrase.offsetMilliseconds) || 0) + offsetMs,
+            });
+          }
+
+          logger.info(
+            `[${logPrefix}] chunk ${i + 1}/${chunks.length}: ${text.split(/\s+/).filter(Boolean).length} words`,
+          );
+          markProgress();
+        }
+
+        if (nativeWords)
+          return formatMaiWordResult(
+            {
+              text: allText.join(" ").replace(/\s+/g, " ").trim(),
+              words: allWords,
+            },
+            args || {},
+          );
+
+        return formatMaiResult(
+          {
+            text: allText.join(" ").replace(/\s+/g, " ").trim(),
+            phrases: allPhrases,
+          },
+          responseFormat,
+          wordTimestamped,
+        );
+      } finally {
+        releases.forEach(release => release());
+        for (const localPath of downloadedPaths) {
+          await deleteTempPath(localPath).catch(() => {});
+        }
+        await markCompletedForCleanUp(requestId, contextId);
+      }
+    },
+  };
+}
+
+export default createMaiTranscriptionPathway();

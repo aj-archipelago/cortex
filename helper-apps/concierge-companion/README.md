@@ -9,6 +9,8 @@ approve the account in Companion. The site and account arrive automatically.
 macOS uses a universal DMG; Windows uses a one-click per-user installer. OS
 installation and open-app prompts still apply.
 
+For desktop use, select **Connect and set up desktop control** when approving the account, or **Set up desktop control** on an already paired computer. Companion opens the needed macOS settings in order and tests capture before enabling access. Choose **Done**. The paired account can then use the desktop across chats until you turn access off.
+
 **Choose a folder** enables the bundled, pinned MCP filesystem server for the
 selected folders, including read and edit operations. No Node installation,
 terminal commands, or JSON are needed.

@@ -1,3 +1,5 @@
+import { SearchPolicy } from '../../lib/searchPolicy.js';
+import { AgentRunAdmission } from '../../lib/agentRunAdmission.js';
 import test from 'ava';
 import Redis from 'ioredis';
 import { spawn, fork } from 'node:child_process';
@@ -9,6 +11,10 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { RedisSearchCache, searchCacheKey } from '../../lib/searchCache.js';
+import { buildFoundrySearch } from '../../lib/foundrySearch.js';
+import googlePathway from '../../pathways/google_cse.js';
+import foundryPathway from '../../pathways/bing_afagent_search_results.js';
+import { typeDef, processPathwayParameters } from '../../server/typeDef.js';
 
 // Explicit opt-in: starts its own disposable Redis and loopback-only provider.
 const localTest = process.env.CORTEX_TEST_LOCAL_REDIS === '1' ? test.serial : test.skip;
@@ -149,6 +155,19 @@ localTest('explicit no-store remains uncached and waiting requests are released 
     t.true(results.every(x => x.elapsedMs < 2000));
 });
 
+localTest('longer Google reuse requires an explicit age and still obeys provider expiry', async t => {
+    let now = Date.now(), loads = 0;
+    const c = cache({ now: () => now, ttlMs: 300_000, googleExtendedTtlMs: 1_800_000 });
+    const r = request(), load = async () => ({ status: 200, data: { count: ++loads }, headers: {} });
+    const first = await c.run(r, load, { maxAgeMs: 3_600_000 });
+    t.is(first.searchCache.ttlMs, 1_800_000);
+    now += 600_000;
+    t.is((await c.run(r, load, { maxAgeMs: 1_800_000 })).searchCache.outcome, 'hit');
+    t.is((await c.run(r, load)).data.count, 2);
+    const limited = await c.run(request(), async () => ({ ...(await load()), headers: { 'Cache-Control': 'max-age=60' } }), { maxAgeMs: 1_800_000 });
+    t.is(limited.searchCache.ttlMs, 60_000);
+});
+
 localTest('expiry and per-call maximum age fetch new evidence without changing query identity', async t => {
     const c = cache({ ttlMs: 180 });
     const r = request();
@@ -162,6 +181,52 @@ localTest('expiry and per-call maximum age fetch new evidence without changing q
     await sleep(210);
     await c.run(r, load);
     t.is(calls, 3);
+});
+
+localTest('pathway defaults inherit retention beyond five minutes; explicit age and refresh still fetch', async t => {
+    for (const pathway of [googlePathway, foundryPathway]) {
+        let now = Date.now(), calls = 0;
+        const events = [];
+        const c = cache({ ttlMs: 900000, now: () => now, fingerprintKey: 'test-secret', onEvent: e => events.push(e) });
+        const r = { ...request(), provider: pathway === googlePathway ? 'google_cse' : 'foundry' };
+        const load = async () => { calls++; return { ...response(), headers: {} }; };
+        const defaultAge = processPathwayParameters(pathway.inputParameters).searchMaxAgeSeconds;
+        t.is(defaultAge, undefined);
+        const gql = typeDef({ ...pathway, name: 'search', objName: 'Search' }).gqlDefinition;
+        t.regex(gql, /searchMaxAgeSeconds: Int(?=[\n)])/);
+        const defaults = { maxAgeMs: Number.isFinite(defaultAge) ? defaultAge * 1000 : undefined };
+        await c.run(r, load, defaults);
+        now += 360000;
+        t.is((await c.run(r, load, defaults)).searchCache.outcome, 'hit');
+        t.like(events[1], { requestedMaxAgeMs: null, maxAgeMs: 900000, ttlMs: 900000, ageMs: 360000, providerCalled: false });
+        t.is(events[0].queryFingerprint, events[1].queryFingerprint);
+        t.is((await c.run(r, load, { maxAgeMs: 300000 })).searchCache.outcome, 'miss');
+        now++;
+        t.is((await c.run(r, load, { maxAgeMs: 0 })).searchCache.outcome, 'miss');
+        now++;
+        t.is((await c.run(r, load, { refresh: true })).searchCache.outcome, 'miss');
+        t.is(calls, 4);
+        t.is(events.length, 5);
+    }
+});
+
+localTest('Foundry fill across a clock boundary is immediately reusable and expires by cache age', async t => {
+    let now = Date.parse('2026-10-28T07:04:58Z'), calls = 0;
+    const events = [];
+    const c = cache({ ttlMs: 300000, now: () => now, onEvent: e => events.push(e), fingerprintKey: 'secret' });
+    const req = () => {
+        const { keyParams, logicalParams } = buildFoundrySearch({ text: 'boundary canary', freshness: 'd1' }, 'model', new Date(now));
+        return { provider: 'foundry', url: 'https://example.org/search', params: keyParams, logicalParams };
+    };
+    const load = async () => { calls++; now += 6000; return { status: 200, data: { value: '{"results":[]}', sources: [] } }; };
+    await c.run(req(), load);
+    t.is((await c.run(req(), load)).searchCache.outcome, 'hit');
+    t.is(calls, 1);
+    t.like(events[1], { ageMs: 0, ttlMs: 300000, resultCount: 0, freshnessClass: 'restricted' });
+    t.is(events[0].queryFingerprint, events[1].queryFingerprint);
+    now += 300001;
+    t.is((await c.run(req(), load)).searchCache.outcome, 'miss');
+    t.is(calls, 2);
 });
 
 localTest('expired owner cannot overwrite a newer result; renewable leases protect slow searches', async t => {
@@ -227,7 +292,96 @@ localTest('feature disabled preserves the existing result shape and leaves share
     const before = (await redis.keys('local-adapter-trial:*')).sort();
     const results = await runWorker(workers[0], [{ q: 'feature-disabled' }], 'google_cse', { enabled: false });
     t.is(results[0].result._searchCache, undefined);
-    t.deepEqual((await redis.keys('local-adapter-trial:*')).sort(), before);
+    t.true((await redis.keys('local-adapter-trial:*')).every(key => before.includes(key))); // Old TTLs may expire.
+});
+
+localTest('atomic user admission across replicas tiers, blocks, isolates users and resets without extending the window', async t => {
+    const namespace = `policy:${randomUUID()}`;
+    const policies = [0, 1, 2].map(() => new SearchPolicy({ redis, namespace, cseLimit: 3, hardLimit: 8, windowMs: 1000 }));
+    const results = await Promise.allSettled(Array.from({ length: 30 }, (_, i) => policies[i % 3].admit('user:one')));
+    const accepted = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+    t.is(accepted.length, 8);
+    t.is(accepted.filter(result => result.provider === 'google_cse').length, 3);
+    t.is(accepted.filter(result => result.provider === 'foundry').length, 5);
+    t.true(results.filter(result => result.status === 'rejected').every(result => result.reason.status === 429));
+    t.is((await policies[0].admit('user:two')).provider, 'google_cse');
+    const key = `${namespace}:${accepted[0].userKey}`;
+    const ttl = await redis.pttl(key);
+    await t.throwsAsync(policies[1].admit('user:one'), { code: 'SEARCH_LIMITED' });
+    t.true(await redis.pttl(key) <= ttl);
+    await redis.pexpire(key, 5);
+    await sleep(10);
+    t.is((await policies[2].admit('user:one')).provider, 'google_cse');
+});
+
+localTest('agent admission holds shared concurrency until completion and rejects repeated launches after the hour budget', async t => {
+    const namespace = `agent:${randomUUID()}`;
+    const a = new AgentRunAdmission({ redis, namespace, concurrent: 2, perHour: 3 });
+    const b = new AgentRunAdmission({ redis, namespace, concurrent: 2, perHour: 3 });
+    const first = await a.acquire('user');
+    const second = await b.acquire('user');
+    await t.throwsAsync(a.acquire('user'), { code: 'AGENT_RUN_LIMITED' });
+    await first();
+    await first();
+    const third = await b.acquire('user');
+    await second(); await third();
+    await t.throwsAsync(a.acquire('user'), { code: 'AGENT_RUN_LIMITED' });
+    const different = await a.acquire('other-user'); await different();
+});
+
+localTest('Foundry source envelopes coalesce across independent caches and never mix with CSE', async t => {
+    const namespace = `foundry:${randomUUID()}`;
+    const caches = [cache({ namespace }), cache({ namespace })];
+    const req = { ...request(), provider: 'foundry' };
+    let calls = 0;
+    const load = async () => { calls++; await sleep(80); return { status: 200, data: { value: '{"results":[]}', citations: [] } }; };
+    const results = await Promise.all(caches.map(c => c.run(req, load)));
+    t.is(calls, 1);
+    t.true(results.every(result => result.data.value === '{"results":[]}'));
+    await caches[0].run({ ...req, provider: 'google_cse' }, load);
+    t.is(calls, 2);
+});
+
+localTest('cancellation reaches the execution owner on another replica', async t => {
+    const replicas = [];
+    for (let i = 0; i < 2; i++) {
+        const child = fork(fileURLToPath(new URL('../fixtures/requestCancellationWorker.mjs', import.meta.url)), [], {
+            env: { PATH: process.env.PATH, NODE_ENV: 'test', OPENAI_API_KEY: 'test-only', STORAGE_CONNECTION_STRING: socket },
+            stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+        });
+        replicas.push(child); workers.push(child);
+        child.stderr.on('data', () => {});
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('Cancellation replica did not start')), 10000);
+            child.once('message', message => { clearTimeout(timer); message.ready ? resolve() : reject(new Error('Not ready')); });
+        });
+    }
+    const send = (child, command, requestId) => new Promise((resolve, reject) => {
+        const id = randomUUID();
+        const timer = setTimeout(() => { child.off('message', listener); reject(new Error('Cancellation command timed out')); }, 5000);
+        const listener = message => { if (message.id === id) { clearTimeout(timer); child.off('message', listener); resolve(); } };
+        child.on('message', listener); child.send({ id, command, requestId });
+    });
+    const requestId = randomUUID();
+    await send(replicas[0], 'register', requestId);
+    const aborted = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Remote cancellation did not arrive')), 5000);
+        replicas[0].once('message', message => { clearTimeout(timer); resolve(message.aborted); });
+    });
+    const waitReleased = id => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { replicas[0].off('message', listener); reject(new Error('Admission not released')); }, 5000);
+        const listener = message => { if (message.released === id) { clearTimeout(timer); replicas[0].off('message', listener); resolve(id); } };
+        replicas[0].on('message', listener);
+    });
+    const canceledRelease = waitReleased(requestId);
+    await send(replicas[1], 'cancel', requestId);
+    t.is(await aborted, requestId);
+    t.is(await canceledRelease, requestId);
+    const completedId = randomUUID();
+    await send(replicas[0], 'register', completedId);
+    const completedRelease = waitReleased(completedId);
+    await send(replicas[1], 'complete', completedId);
+    t.is(await completedRelease, completedId);
 });
 
 localTest('real Redis shutdown falls through to the provider through the full adapter', async t => {

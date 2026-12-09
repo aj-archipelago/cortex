@@ -1,6 +1,11 @@
 import test from 'ava';
 import { PathwayResolver } from '../../../server/pathwayResolver.js';
 import sinon from 'sinon';
+import Keyv from 'keyv';
+import { randomBytes } from 'node:crypto';
+import { AssistantMemoryStorage } from '../../../lib/assistantMemoryStorage.js';
+import { assistantMemory } from '../../../lib/assistantMemory.js';
+import transcribeGemini from '../../../pathways/transcribe_gemini.js';
 import { mockConfig, mockPathwayString, mockModelEndpoints } from '../../helpers/mocks.js';
 
 const mockPathway = mockPathwayString;
@@ -43,6 +48,30 @@ test('resolve calls promptAndParse when async is false', async (t) => {
   const result = await resolver.resolve(mockArgs);
   t.true(promptAndParseStub.calledOnce);
   t.is(result, 'test-result');
+});
+
+test.serial('Gemini transcribes scoped media without opening the owner’s encrypted memory', async t => {
+  const args = { contextId: 'media-owner', file: 'gs://fixture/short.wav', responseFormat: 'text' };
+  const memory = new AssistantMemoryStorage(new Keyv(), null, { allowVolatile: true });
+  const key = randomBytes(32).toString('hex');
+  await memory.saveContext(args.contextId, key, { privateNote: 'owner only' }, {});
+  await t.throwsAsync(memory.preload(args.contextId), { message: 'Memory decryption key required.' });
+
+  const preload = sinon.stub(assistantMemory(), 'preload').callsFake(memory.preload.bind(memory));
+  t.teardown(() => preload.restore());
+  const resolver = new PathwayResolver({
+    config: mockConfig, endpoints: mockModelEndpoints, args,
+    pathway: { ...transcribeGemini, name: 'transcribe_gemini', model: 'testModel' },
+  });
+  sinon.stub(resolver, 'processRequest').callsFake(async modelArgs => {
+    t.is(modelArgs.contextId, args.contextId);
+    t.deepEqual(resolver.savedContext, {});
+    return 'the transcript';
+  });
+
+  t.is(await resolver.resolve(args), 'the transcript');
+  t.deepEqual(resolver.errors, []);
+  t.false(preload.called);
 });
 
 test('processInputText returns input text if no chunking', (t) => {
@@ -184,4 +213,34 @@ test('promptAndParse handles model swap errors gracefully', async (t) => {
   logErrorStub.restore();
   processRequestStub.restore();
   parseStub.restore();
+});
+test.serial('first useful output excludes protocol and whitespace and carries round identity', async t => {
+    const { PassThrough } = await import('node:stream');
+    const { default: latencyTrace } = await import('../../../lib/latencyTrace.js');
+    const marks = sinon.stub(latencyTrace, 'mark');
+    t.teardown(() => marks.restore());
+    const resolver = t.context.pathwayResolver;
+    resolver.modelRound = 2;
+    resolver.roundStartedAt = performance.now();
+    resolver.lastToolCompletedAt = performance.now() - 5;
+    resolver.publishNestedRequestProgress = () => {};
+    resolver.modelExecutor.plugin.processStreamEvent = (event, progress) => ({
+        ...progress, data: event.data, progress: JSON.parse(event.data).done ? 1 : 0.5,
+    });
+    const stream = new PassThrough();
+    const reading = resolver.handleStream(stream);
+    const emit = data => stream.write(`data: ${JSON.stringify(data)}\n\n`);
+    emit({ choices: [{ delta: { role: 'assistant' } }] });
+    emit({ choices: [{ delta: { content: '\n ' } }] });
+    t.false(marks.args.some(([name]) => name === 'stream.firstText'));
+    emit({ choices: [{ delta: { tool_calls: [{ id: 'call-1' }] } }] });
+    emit({ choices: [{ delta: { content: 'Answer' } }] });
+    emit({ choices: [{ delta: { content: ' continues' } }] });
+    emit({ done: true });
+    await reading;
+    const textMarks = marks.args.filter(([name]) => name === 'stream.firstText');
+    t.is(textMarks.length, 1);
+    t.is(textMarks[0][1].round, 2);
+    t.true(textMarks[0][1].afterToolMs >= 5);
+    t.is(marks.args.filter(([name]) => name === 'stream.firstTool').length, 1);
 });

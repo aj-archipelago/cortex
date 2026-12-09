@@ -78,7 +78,7 @@ class OpenAIChatPlugin extends ModelPlugin {
 
         const requestParameters = {
         messages: requestMessages,
-        temperature: this.temperature ?? 0.7,
+        ...(this.model.supportsSamplingParameters !== false ? { temperature: this.temperature ?? 0.7 } : {}),
         ...(stream !== undefined ? { stream } : {}),
         ...(tools && tools.length > 0 ? { tools, tool_choice: parameters.tool_choice || 'auto' } : {}),
         ...(functions && functions.length > 0 ? { functions } : {}),

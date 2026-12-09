@@ -5,7 +5,7 @@ import { config } from '../../../config.js';
 import { cfhAxios } from '../../../lib/cfhClient.js';
 import { ensureShortLivedUrl, renewManagedImageUrl } from '../../../lib/fileUtils.js';
 import { getSignedUrlTiming, isSignedUrlFresh } from '../../../lib/signedUrlExpiry.js';
-import { refreshChatImageUrls, runWithFreshImageUrls } from '../../../lib/imageUrlLifecycle.js';
+import { refreshChatImageUrls, runWithFreshImageUrls, TOOL_PREVIEW } from '../../../lib/imageUrlLifecycle.js';
 import ModelPlugin from '../../../server/plugins/modelPlugin.js';
 import OpenAIResponsesPlugin from '../../../server/plugins/openAiResponsesPlugin.js';
 import { Prompt } from '../../../server/prompt.js';
@@ -212,3 +212,51 @@ test('renewal fan-out is bounded and cancellation during renewal prevents a mode
     });
     t.is(run.callCount, 0);
 });
+
+test('a failed tool preview leaves usable results, user images and the other previews in the final answer call', async t => {
+    const url = 'https://example.org/failed-preview.jpg';
+    const good = 'https://example.org/available-preview.jpg';
+    const block = value => ({type: 'image_url', image_url: {url: value}});
+    const tool = {role: 'tool', tool_call_id: 'search', content: 'Sources and captions already found'};
+    const user = {role: 'user', content: [block(good)]};
+    const link = {type: 'text', text: 'Image URLs for markdown: ' + url};
+    const preview = {role: 'user', [TOOL_PREVIEW]: true, content: [link, block(url), block(good)]};
+    const args = {chatHistory: [user, tool, preview], tools: [{name: 'search'}]};
+    const resolver = {errors: ['prior warning']};
+    let calls = 0;
+    const result = await runWithFreshImageUrls(args, resolver, async next => {
+        if (++calls === 1) throw new Error('Error while downloading ' + url);
+        t.deepEqual(next.chatHistory.slice(0, 2), [user, tool]);
+        t.deepEqual(next.chatHistory[2].content[0], link);
+        t.regex(next.chatHistory[2].content[1].text, /could not inspect/);
+        t.deepEqual(next.chatHistory[2].content[2], block(good));
+        t.is(next.tool_choice, 'none');
+        t.is(next.tools, undefined);
+        return 'partial answer';
+    });
+    t.is(result, 'partial answer');
+    t.is(calls, 2);
+    t.deepEqual(resolver.errors, ['prior warning']);
+    t.deepEqual(preview.content[1], block(url));
+});
+
+for (const stop of ['cancellation', 'started callback', 'user attachment failure']) {
+    test('preview fallback stops on ' + stop, async t => {
+        const image = url => ({type: 'image_url', image_url: {url}});
+        const args = {chatHistory: [
+            {role: 'user', content: [image('https://example.org/user.png')]},
+            {role: 'user', [TOOL_PREVIEW]: true, content: [image('https://example.org/tool.png')]},
+        ]};
+        const resolver = {errors: []};
+        let calls = 0;
+        const result = await runWithFreshImageUrls(args, resolver, async () => {
+            calls++;
+            resolver.toolCallbackInvoked = stop === 'started callback';
+            resolver.errors.push('Error while downloading https://example.org/user.png');
+            return null;
+        }, {isCanceled: () => stop === 'cancellation' && calls > 0});
+        t.is(result, null);
+        t.is(calls, 1);
+        t.is(resolver.errors.length, 1);
+    });
+}

@@ -3,9 +3,9 @@
 
 import pubsub from '../pubsub.js';
 import { v4 as uuidv4 } from 'uuid';
-import { createParser } from 'eventsource-parser';
 import logger from '../../lib/logger.js';
-import { markWeeklyCostUpstreamRejected } from './weeklyCostMiddleware.js';
+import { getDefaultReasoningEffort } from '../../lib/reasoningEffort.js';
+import { nativePassthrough, nativeRequestHeaders } from './nativePassthrough.js';
 import { processRestRequest } from './processRestRequest.js';
 import {
     startSSEStream,
@@ -18,9 +18,8 @@ import {
     parseToolCalls,
     generateResponseId,
     logTokenUsage,
-    setupPassthroughStreaming,
 } from './restUtils.js';
-import { modelEndpoints, selectEndpoint, axios, buildLimiterScheduleOptions } from '../../lib/requestExecutor.js';
+import { modelEndpoints, selectEndpoint } from '../../lib/requestExecutor.js';
 
 // Model types whose upstream natively speaks the OpenAI chat completions protocol
 // and can be passed through without conversion.
@@ -35,13 +34,15 @@ const getChatPassthroughModelName = (model, endpoint) => {
     return endpoint?.params?.model || model.params?.model || model.emulateOpenAIChatModel || model.name;
 };
 
-const sendOpenAIError = (res, message, status = 502, type = 'server_error') => {
-    res.status(status).json({
-        error: {
-            message,
-            type,
-        }
+const sendPathwayExecutionError = (res, pathwayResponse) => {
+    const message = extractPathwayErrorMessage(pathwayResponse);
+    if (!message) return false;
+    // Converted pathways do not retain the upstream HTTP status. Surface the
+    // failure instead of manufacturing a successful, empty completion.
+    res.status(502).json({
+        error: { message, type: 'server_error', code: 'pathway_execution_failed' }
     });
+    return true;
 };
 
 /**
@@ -63,7 +64,19 @@ const handleChatCompletionsPassthrough = async (req, res, pathwayModelName) => {
 
     const isStreaming = Boolean(req.body.stream);
     const requestBody = { ...req.body };
-    if (isStreaming && req.weeklyCostBudget) {
+    if (model.supportsImageInput === false && Array.isArray(requestBody.messages) &&
+        requestBody.messages.some(message => Array.isArray(message?.content) &&
+            message.content.some(part => part?.type !== 'text' &&
+                !(message.role === 'assistant' && part?.type === 'refusal')))) {
+        res.status(400).json({ error: { type: 'invalid_request_error', message: 'The selected model only accepts text.' } });
+        return;
+    }
+    const defaultReasoningEffort = getDefaultReasoningEffort(model);
+    if (defaultReasoningEffort && requestBody.reasoning_effort === undefined) {
+        requestBody.reasoning_effort = defaultReasoningEffort;
+    }
+
+    if (isStreaming && req.weeklyCostBudget && requestBody.stream_options?.include_usage === undefined) {
         requestBody.stream_options = { ...requestBody.stream_options, include_usage: true };
     }
 
@@ -73,119 +86,21 @@ const handleChatCompletionsPassthrough = async (req, res, pathwayModelName) => {
     }
 
     const url = endpoint.url;
-    const headers = {
-        'Content-Type': 'application/json',
-        ...endpoint.headers
-    };
+    const headers = nativeRequestHeaders(req, endpoint.headers);
 
     logger.info(`[${requestId}] Chat completions passthrough: ${model.type} ${isStreaming ? 'streaming' : 'non-streaming'}`);
 
-    const abortController = new AbortController();
-
-    try {
-        const response = await endpoint.limiter.schedule(buildLimiterScheduleOptions(requestId), async () => {
-            req.weeklyCostUpstreamStarted = true;
-            return axios({
-                method: 'POST',
-                url,
-                headers,
-                data: requestBody,
-                responseType: isStreaming ? 'stream' : 'json',
-                timeout: 600000,
-                signal: abortController.signal
-            });
-        });
-
-        if (!isStreaming) {
-            logTokenUsage({
-                req,
-                usage: response.data?.usage,
-                model: response.data?.model || upstreamModelName,
-                route: req.path,
-                requestId
-            });
-            res.json(response.data);
-            return;
-        }
-
-        startSSEStream(res);
-
-        let usageLogged = false;
-        const onParse = (event) => {
-            if (event.type !== 'event') return;
-            if (res.writableEnded) return;
-
-            const data = event.data;
-
-            // Forward terminal sentinel verbatim
-            if (data === '[DONE]') {
-                res.write(`data: [DONE]\n\n`);
-                return;
-            }
-
-            // Capture usage when present (final chunk if stream_options.include_usage=true)
-            if (!usageLogged) {
-                try {
-                    const parsed = JSON.parse(data);
-                    if (parsed?.usage) {
-                        logTokenUsage({
-                            req,
-                            usage: parsed.usage,
-                            model: parsed.model || upstreamModelName,
-                            route: req.path,
-                            requestId
-                        });
-                        usageLogged = Boolean(req._cortexUsageLogged);
-                    }
-                } catch {
-                    // non-JSON data line; forward as-is
-                }
-            }
-
-            res.write(`data: ${data}\n\n`);
-        };
-
-        const sseParser = createParser(onParse);
-
-        setupPassthroughStreaming({
-            req,
-            res,
-            incomingMessage: response.data,
-            sseParser,
-            abortController,
-            requestId,
-            logPrefix: 'Chat completions'
-        });
-
-    } catch (error) {
-        markWeeklyCostUpstreamRejected(req, error);
-        const status = error.response?.status || 500;
-        let errorData;
-        if (error.response?.data && typeof error.response.data === 'object') {
-            errorData = {
-                type: error.response.data.error?.type || 'error',
-                message: error.response.data.error?.message || error.response.data.message || error.message
-            };
-        } else {
-            errorData = { type: 'error', message: error.message };
-        }
-
-        logger.error(`[${requestId}] Chat completions passthrough error: ${status} ${errorData.message}`);
-
-        if (isStreaming && !res.headersSent) {
-            startSSEStream(res);
-            res.write(`data: ${JSON.stringify({ error: errorData })}\n\n`);
-            res.write(`data: [DONE]\n\n`);
-            res.end();
-        } else if (!res.headersSent) {
-            res.status(status).json({ error: errorData });
-        }
-    }
+    await nativePassthrough({
+        req, res, endpoint, requestId, modelName: upstreamModelName, modelType: model.type,
+        protocol: 'chat',
+        prepareRequest: async () => ({ url, headers, data: requestBody }),
+    });
 };
 
 const processIncomingStream = (requestId, req, res, jsonResponse, pathway, modelName) => {
     let latestUsage = null;
-    const finishStream = (res, jsonResponse) => {
+    let terminalSent = false;
+    const finishStream = (res, jsonResponse, finishReason = 'stop') => {
         logTokenUsage({
             req,
             usage: latestUsage,
@@ -193,16 +108,15 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
             route: req?.path,
             requestId
         });
-        // If we haven't sent the stop message yet, do it now
-        if (jsonResponse.choices?.[0]?.finish_reason == null) {
+        if (!terminalSent) {
             let jsonEndStream = JSON.parse(JSON.stringify(jsonResponse));
 
             if (jsonEndStream.object === 'text_completion') {
                 jsonEndStream.choices[0].index = 0;
-                jsonEndStream.choices[0].finish_reason = "stop";
+                jsonEndStream.choices[0].finish_reason = finishReason;
                 jsonEndStream.choices[0].text = "";
             } else {
-                jsonEndStream.choices[0].finish_reason = "stop";
+                jsonEndStream.choices[0].finish_reason = finishReason;
                 jsonEndStream.choices[0].index = 0;
                 jsonEndStream.choices[0].delta = {};
             }
@@ -218,8 +132,9 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
         const dataString = (data==='[DONE]') ? data : JSON.stringify(data);
 
         if (!res.writableEnded) {
+            if (data?.choices?.[0]?.finish_reason) terminalSent = true;
             res.write(`data: ${dataString}\n\n`);
-            logger.debug(`REST SEND: data: ${dataString}`);
+            logger.debug(`REST stream sent ${dataString.length} characters`);
         }
     }
 
@@ -228,10 +143,7 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
         if (jsonResponse.object === 'text_completion') {
             jsonResponse.choices[0].text = inputText;
         } else {
-            if (!jsonResponse.choices[0].delta) {
-                jsonResponse.choices[0].delta = {};
-            }
-            jsonResponse.choices[0].delta.content = inputText;
+            jsonResponse.choices[0].delta = { content: inputText };
         }
 
         return jsonResponse;
@@ -240,10 +152,7 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
     const fillJsonResponseWithToolCalls = (jsonResponse, toolCalls, finishReason) => {
         jsonResponse.choices[0].finish_reason = finishReason ?? null;
         if (jsonResponse.object !== 'text_completion') {
-            if (!jsonResponse.choices[0].delta) {
-                jsonResponse.choices[0].delta = {};
-            }
-            jsonResponse.choices[0].delta.tool_calls = toolCalls;
+            jsonResponse.choices[0].delta = { tool_calls: toolCalls };
         }
         return jsonResponse;
     }
@@ -297,7 +206,7 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
 
         if (data.requestProgress.requestId !== requestId) return;
 
-        logger.debug(`REQUEST_PROGRESS received progress: ${data.requestProgress.progress}, data: ${data.requestProgress.data}`);
+        logger.debug(`REQUEST_PROGRESS received progress: ${data.requestProgress.progress}`);
 
         const { progress, data: progressData, error: progressError } = data.requestProgress;
 
@@ -308,6 +217,10 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
                 sendStreamData(jsonResponse);
                 safeUnsubscribe(subscription);
                 finishStream(res, jsonResponse);
+                return;
+            }
+
+            if (progressData == null) {
                 return;
             }
 
@@ -332,6 +245,11 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
                 latestUsage = messageJson.usage;
             }
 
+            // The Responses plugin already emitted the argument deltas. These
+            // completion snapshots must not become chat content or replay them.
+            if (messageJson.type === 'response.function_call_arguments.done' ||
+                messageJson.type === 'response.output_item.done') return;
+
             // Check if this is a streaming event with tool calls
             if (messageJson.choices && messageJson.choices[0] && messageJson.choices[0].delta) {
                 const delta = messageJson.choices[0].delta;
@@ -339,41 +257,31 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
 
                 // Handle tool calls in streaming events
                 if (delta.tool_calls) {
-                    fillJsonResponseWithToolCalls(jsonResponse, delta.tool_calls, finishReason);
+                    fillJsonResponseWithToolCalls(jsonResponse, delta.tool_calls, finishReason ?? null);
                     sendStreamData(jsonResponse);
 
-                    if (finishReason === "tool_calls" || progress === 1) {
+                    if (finishReason || progress === 1) {
                         safeUnsubscribe(subscription);
-                        finishStream(res, jsonResponse);
+                        finishStream(res, jsonResponse, finishReason || 'tool_calls');
                     }
                     return;
                 }
 
-                // Handle the case where we get an empty delta with finish_reason: "tool_calls"
-                if (
-                    (finishReason === "tool_calls" || finishReason === "function_call") &&
-                    Object.keys(delta).length === 0
-                ) {
-                    jsonResponse.choices[0].finish_reason = finishReason;
-                    jsonResponse.choices[0].delta = {};
-                    sendStreamData(jsonResponse);
+                if (finishReason && Object.keys(delta).length === 0) {
                     safeUnsubscribe(subscription);
-                    finishStream(res, jsonResponse);
+                    finishStream(res, jsonResponse, finishReason);
                     return;
                 }
 
                 // Handle function calls in streaming events
                 if (delta.function_call) {
-                    if (!jsonResponse.choices[0].delta) {
-                        jsonResponse.choices[0].delta = {};
-                    }
-                    jsonResponse.choices[0].delta.function_call = delta.function_call;
+                    jsonResponse.choices[0].delta = { function_call: delta.function_call };
                     jsonResponse.choices[0].finish_reason = finishReason ?? null;
                     sendStreamData(jsonResponse);
 
-                    if (finishReason === "function_call") {
+                    if (finishReason || progress === 1) {
                         safeUnsubscribe(subscription);
-                        finishStream(res, jsonResponse);
+                        finishStream(res, jsonResponse, finishReason || 'function_call');
                     }
                     return;
                 }
@@ -387,9 +295,9 @@ const processIncomingStream = (requestId, req, res, jsonResponse, pathway, model
                     fillJsonResponse(jsonResponse, delta.content);
                     sendStreamData(jsonResponse);
 
-                    if (finishReason === "stop") {
+                    if (finishReason) {
                         safeUnsubscribe(subscription);
-                        finishStream(res, jsonResponse);
+                        finishStream(res, jsonResponse, finishReason);
                     }
                     return;
                 }
@@ -457,13 +365,11 @@ function registerOpenAICompletionsRoute(app, pathways, openAIChatModels, openAIC
 
         const pathway = pathways[pathwayName];
         const parameterMap = { text: 'prompt' };
+        // REST defaults to a synchronous reply even when the GraphQL pathway defaults to streaming.
+        req.body.stream ??= false;
         req.weeklyCostUpstreamStarted = true;
         const pathwayResponse = await processRestRequest(server, req, pathway, pathwayName, parameterMap);
-        const pathwayError = extractPathwayErrorMessage(pathwayResponse);
-        if (pathwayError) {
-            sendOpenAIError(res, pathwayError);
-            return;
-        }
+        if (sendPathwayExecutionError(res, pathwayResponse)) return;
         const { resultText, resultData } = extractResponseData(pathwayResponse);
         const { usage } = parseToolCalls(resultData, resultText);
 
@@ -525,13 +431,11 @@ function registerOpenAICompletionsRoute(app, pathways, openAIChatModels, openAIC
             return;
         }
 
+        // REST defaults to a synchronous reply even when the GraphQL pathway defaults to streaming.
+        req.body.stream ??= false;
         req.weeklyCostUpstreamStarted = true;
         const pathwayResponse = await processRestRequest(server, req, pathway, pathwayName);
-        const pathwayError = extractPathwayErrorMessage(pathwayResponse);
-        if (pathwayError) {
-            sendOpenAIError(res, pathwayError);
-            return;
-        }
+        if (sendPathwayExecutionError(res, pathwayResponse)) return;
         const { resultText, resultData } = extractResponseData(pathwayResponse);
         const { messageContent, toolCalls, functionCall, finishReason, usage } = parseToolCalls(resultData, resultText);
 

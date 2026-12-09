@@ -1,7 +1,13 @@
+import { buildCatalogMediaInput } from "./replicateCatalogMedia.js";
+
 // Model-specific contracts verified against Replicate's public input schemas.
 // No arbitrary provider fields are forwarded from the caller.
 const MODELS = new Set([
     "replicate-gpt-image-2.5-flare", "replicate-gpt-image-2.5-sunburst",
+    "replicate-gpt-image-2.6-sunburst", "replicate-gpt-image-2.6-flare",
+    "replicate-minimax-h3-lite", "replicate-minimax-h3-highspeed",
+    "replicate-kling-v4.0", "replicate-kling-v4-flash",
+    "replicate-ideogram-4-6-precise-edit", "replicate-p-video-2-pro-lipsync",
     "replicate-wan-3", "replicate-p-video-2-pro", "replicate-p-video-2", "replicate-flux-3",
     "replicate-seedance-2.5", "replicate-minimax-h3",
     "replicate-ltx-2.5-fast", "replicate-qwen-image-3-pro",
@@ -25,6 +31,8 @@ const checkCount = (items, max, label) => {
 };
 
 export function buildPriorityMediaInput(modelId, prompt, parameters) {
+    const catalogInput = buildCatalogMediaInput(modelId, prompt, parameters);
+    if (catalogInput) return catalogInput;
     if (!MODELS.has(modelId)) return null;
     prompt = prompt || "";
     const p = parameters;
@@ -59,18 +67,30 @@ export function buildPriorityMediaInput(modelId, prompt, parameters) {
         if (last && !first) throw new Error("An end frame requires a start frame");
     };
     switch (modelId) {
+        case "replicate-gpt-image-2.6-sunburst":
+        case "replicate-gpt-image-2.6-flare":
         case "replicate-gpt-image-2.5-flare":
         case "replicate-gpt-image-2.5-sunburst": {
-            requirePrompt(); noOtherMedia(); checkCount(images, 10, "GPT Image 2.5");
+            requirePrompt(); noOtherMedia(); checkCount(images, 10, "GPT Image");
+            const is26 = modelId.startsWith("replicate-gpt-image-2.6-");
             const background = pick(p.background, ["auto", "transparent", "opaque"], "auto");
-            const format = pick(p.outputFormat, ["png", "webp", "jpeg"], "png");
-            if (background === "transparent" && format === "jpeg") throw new Error("Transparent backgrounds require PNG or WebP");
+            const formats = is26 ? ["png", "webp", "jpeg", "gif", "svg"] : ["png", "webp", "jpeg"];
+            const format = pick(p.outputFormat, formats, "png");
+            const count = integer(p.numberResults, 1, 10, 1);
+            if (format === "svg" && (images.length || count !== 1)) throw new Error("SVG requires text-to-image generation with one output");
+            if (background === "transparent" && !["png", "webp"].includes(format)) throw new Error("Transparent backgrounds require PNG or WebP");
             return clean({ prompt, input_images: images.length ? images : undefined,
                 aspect_ratio: pick(p.aspectRatio, ["1:1","3:2","2:3","4:3","3:4","16:9","9:16","auto","1024x1024","1536x1024","1024x1536","1536x1152","1152x1536","2048x2048","2048x1152","1152x2048","3840x2160","2160x3840"], "1:1"),
                 quality: pick(p.quality, ["auto", "low", "medium", "high", "xhigh", "max"], "auto"),
                 background, output_format: format,
-                number_of_images: integer(p.numberResults, 1, 10, 1),
-                ...(format !== "png" ? { output_compression: integer(p.outputCompression, 0, 100, 90) } : {}),
+                number_of_images: count,
+                complexity: is26 ? pick(p.complexity, ["low", "medium", "high"], "high") : undefined,
+                ...(format === "gif" ? {
+                    frame_count: integer(p.frameCount, 2, 16, 9),
+                    frame_duration_ms: integer(p.frameDurationMs, 20, 2000, 200),
+                } : {}),
+                svg_model: format === "svg" ? pick(p.svgModel, ["gpt-5.6-terra", "gpt-6-astra", "gpt-5.5", "gpt-5.4", "gpt-6-luna"], "gpt-5.6-terra") : undefined,
+                ...(["jpeg", "webp"].includes(format) ? { output_compression: integer(p.outputCompression, 0, 100, 90) } : {}),
             });
         }
         case "replicate-wan-3":
@@ -85,10 +105,10 @@ export function buildPriorityMediaInput(modelId, prompt, parameters) {
         case "replicate-p-video-2-pro":
             requirePrompt(); noOtherMedia(); requireFrames();
             return clean({ prompt, image: first, last_frame_image: last, seed,
-                mode: pick(p.generationMode, ["speed", "quality"], "speed"),
+                mode: pick(p.generationMode, ["speed", "quality", "cost"], "speed"),
                 prompt_upsampler: pick(p.promptUpsampler, ["off", "turbo", "max"], "turbo"),
                 duration: integer(p.duration, 5, 15, 5),
-                resolution: pick(p.resolution, ["480p", "768p"], "768p"),
+                resolution: pick(p.resolution, ["480p", "768p", "1080p", "2k", "4k"], "768p"),
                 aspect_ratio: pick(p.aspectRatio, ["16:9","9:16","4:3","3:4","3:2","2:3","1:1"], "16:9") });
         case "replicate-p-video-2":
             requirePrompt(); requireFrames(); checkCount(audios, 1, "P-Video-2 audio");
@@ -180,9 +200,87 @@ export function buildPriorityMediaInput(modelId, prompt, parameters) {
             });
         }
         case "replicate-minimax-h3":
-            // The authenticated model API currently returns latest_version:null.
-            // Do not guess a request schema or submit paid predictions.
-            throw new Error("MiniMax H3 is awaiting a published Replicate API schema");
+        case "replicate-minimax-h3-lite":
+        case "replicate-minimax-h3-highspeed": {
+            requirePrompt();
+            const lite = modelId === "replicate-minimax-h3-lite";
+            const highspeed = modelId === "replicate-minimax-h3-highspeed";
+            if (roles.some(role => role && !["reference", "start_frame", "end_frame"].includes(role))) throw new Error("Unsupported H3 image role");
+            checkCount(references, 9, "H3 images");
+            checkCount(videos, 3, "H3 videos");
+            checkCount(audios, 3, "H3 audio");
+            const frames = explicitRoles && (first || last);
+            if (frames && (references.length || videos.length || audios.length)) throw new Error("Choose first/last frames or reference media for H3");
+            if (audios.length && !references.length && !videos.length) throw new Error("H3 reference audio needs a reference image or video");
+            const ratios = ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"];
+            return clean({
+                prompt, duration: integer(p.duration, 4, 15, 5),
+                ratio: frames ? (lite ? undefined : "adaptive") : pick(p.aspectRatio, lite ? ratios : ["adaptive", ...ratios], "16:9"),
+                resolution: highspeed ? undefined : pick(p.resolution, lite ? ["480P", "768P"] : ["768P", "2K"], lite ? "768P" : "2K"),
+                first_frame_image: frames ? first : undefined,
+                last_frame_image: frames ? last : undefined,
+                reference_image_urls: references.length ? references : undefined,
+                reference_video_urls: videos.length ? videos : undefined,
+                reference_audio_urls: audios.length ? audios : undefined,
+            });
+        }
+        case "replicate-kling-v4.0":
+        case "replicate-kling-v4-flash": {
+            requirePrompt();
+            const flash = modelId === "replicate-kling-v4-flash";
+            const allowed = flash ? ["start_frame", "reference"] : ["start_frame", "middle_frame", "end_frame", "reference"];
+            if (roles.some(role => role && !allowed.includes(role))) throw new Error("Unsupported Kling image role");
+            if (audios.length) throw new Error("Kling does not accept audio references");
+            checkCount(images, 10, "Kling images");
+            checkCount(videos, 5, "Kling videos");
+            if (prompt.length > 26000) throw new Error("Kling prompts can contain at most 26000 characters");
+            const editing = pick(p.videoReferenceType, ["feature", "base"], "feature") === "base";
+            if (editing && !videos.length) throw new Error("Attach the video to edit first");
+            const start = images[roles.indexOf("start_frame")];
+            const middle = images.filter((_, i) => roles[i] === "middle_frame");
+            const end = images[roles.indexOf("end_frame")];
+            const refs = images.filter((_, i) => !roles[i] || roles[i] === "reference");
+            return clean({
+                prompt, start_image: start, end_image: end, middle_images: middle.length ? middle : undefined,
+                reference_images: refs, base_video: editing ? videos[0] : undefined,
+                reference_videos: editing ? videos.slice(1) : videos,
+                duration: editing ? undefined : integer(p.duration, 3, flash ? 20 : 30, 5),
+                aspect_ratio: editing || start || end || middle.length ? undefined : pick(p.aspectRatio, ["16:9", "9:16", "1:1", "21:9"], "16:9"),
+                resolution: flash ? undefined : pick(p.resolution, ["720p", "1080p"], "1080p"),
+            });
+        }
+        case "replicate-ideogram-4-6-precise-edit": {
+            requirePrompt(); noOtherMedia();
+            checkCount(images, 5, "Ideogram edit");
+            if (roles.some(role => role && !["source", "mask", "reference"].includes(role))) throw new Error("Unsupported Ideogram image role");
+            for (const role of ["source", "mask"]) {
+                if (roles.filter(value => value === role).length > 1) throw new Error("Only one " + role + " image is supported");
+            }
+            const maskIndex = roles.indexOf("mask");
+            const sourceIndex = roles.includes("source") ? roles.indexOf("source") : images.findIndex((_, i) => i !== maskIndex);
+            if (sourceIndex < 0) throw new Error("Attach a source image to edit");
+            const quality = pick(p.quality, ["very_low", "low", "medium", "high"], "medium");
+            const region = p.contextWindow?.trim() || "auto";
+            if (!["auto", "none"].includes(region)) {
+                if (!/^\d+,\d+,\d+,\d+$/.test(region)) throw new Error("Use auto, none, or y_min,x_min,y_max,x_max for the edit region");
+                const [y0, x0, y1, x1] = region.split(",").map(Number);
+                const height = y1 - y0, width = x1 - x0;
+                const max = quality === "very_low" ? 2048 : 4096;
+                if (Math.min(height, width) < 256 || Math.max(height, width) > max || width > 6 * height || height > 6 * width || Math.max(y1, x1) > 8192) {
+                    throw new Error("Edit region exceeds Ideogram dimensions or aspect ratio");
+                }
+            }
+            if (seed > 2147483647) throw new Error("Ideogram seed must not exceed 2147483647");
+            return clean({
+                prompt, image: images[sourceIndex], mask: images[maskIndex], quality, context_window: region,
+                num_images: integer(p.numberResults, 1, 8, 1), seed,
+                reference_images: images.filter((_, i) => i !== sourceIndex && i !== maskIndex),
+            });
+        }
+        case "replicate-p-video-2-pro-lipsync": {
+            if (images.length || videos.length !== 1 || audios.length !== 1) throw new Error("Lip sync requires exactly one video and one audio track");
+            return clean({ video: videos[0], audio: audios[0], seed, enable_safety_filter: true });
+        }
         case "replicate-elevenlabs-dubbing": {
             checkCount(videos, 1, "Dubbing video"); checkCount(audios, 1, "Dubbing audio");
             if (images.length || videos.length + audios.length + Number(Boolean(p.sourceUrl)) !== 1) throw new Error("Dubbing requires exactly one audio/video reference or source URL");

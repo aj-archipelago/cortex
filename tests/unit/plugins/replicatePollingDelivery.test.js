@@ -59,3 +59,18 @@ test.serial('provider moderation failure is terminal and is not retried', async 
     t.regex((await result).message, /E005/);
     t.is(calls, 1);
 });
+
+test.serial('video upscaling delivers a result after five minutes, while image upscaling keeps its deadline', async t => {
+    const { clock, plugin, request } = setup(t, now => now >= 385_000
+        ? { status: 'succeeded', output: 'https://provider.test/upscaled.mp4' }
+        : { status: 'processing' });
+    plugin.model.metadata = { category: 'upscaling', mediaDefaults: { inputVideos: [1, 1] } };
+    const video = plugin.execute('', {}, {}, request);
+    await clock.tickAsync(385_000);
+    t.is((await video).artifacts[0].url, 'https://provider.test/upscaled.mp4');
+    clock.setSystemTime(0);
+    plugin.model.metadata = { category: 'upscaling', mediaDefaults: { inputImages: [1, 1] } };
+    const image = plugin.execute('', {}, {}, request).catch(error => error);
+    await clock.tickAsync(300_000);
+    t.regex((await image).message, /timed out after 300 seconds/);
+});

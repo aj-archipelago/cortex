@@ -15,7 +15,26 @@ import {
     getMimeTypeFromFilename,
     getMimeTypeFromExtension,
     isTextMimeType,
+    isHostedCloudStorageUrl,
 } from '../../../lib/fileUtils.js';
+
+test('cloud storage classification checks the parsed hostname, not text elsewhere in the URL', t => {
+    for (const url of [
+        'https://account.blob.core.windows.net/container/file?sig=test',
+        'https://storage.googleapis.com/bucket/file',
+        'https://bucket.storage.googleapis.com/file',
+    ]) t.true(isHostedCloudStorageUrl(url), url);
+    for (const url of [
+        'https://account.blob.core.windows.net.evil.example/file',
+        'https://storage.googleapis.com.evil.example/file',
+        'https://evil.example/blob.core.windows.net/file',
+        'https://evil.example/?url=storage.googleapis.com/file',
+        'https://storage.googleapis.com@evil.example/file',
+        'https://user:secret@storage.googleapis.com/file',
+        'file://storage.googleapis.com/file',
+        null,
+    ]) t.false(isHostedCloudStorageUrl(url), String(url));
+});
 
 function createFileAccessPlan(contextId) {
     return contextId
@@ -663,4 +682,13 @@ test('constructFolderPath produces stable folder storage paths', t => {
     for (const [input, expected] of cases) {
         t.is(constructFolderPath(input), expected, `Mismatch for input ${JSON.stringify(input)}`);
     }
+});
+
+test('workspace MP4 references recover the media type from stored paths and signed URLs', async t => {
+    const { getActualContentMimeType } = await import('../../../lib/fileUtils.js');
+    const generic = { contentType: 'application/octet-stream', mimeType: 'application/octet-stream' };
+    t.is(getActualContentMimeType({ ...generic, blobPath: 'chats/test/clip.mp4' }), 'video/mp4');
+    t.is(getActualContentMimeType({ ...generic, url: 'https://example.test/clip.mp4?sig=example' }), 'video/mp4');
+    t.is(getActualContentMimeType({ ...generic, contentType: 'video/webm', blobPath: 'clip.mp4' }), 'video/webm');
+    t.is(getActualContentMimeType({ ...generic, displayFilename: 'clip.mp4' }), 'application/octet-stream');
 });

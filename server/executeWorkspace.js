@@ -10,6 +10,7 @@
 // The resolver supports both legacy pathway formats and new dynamic pathways with cortexPathwayName.
 
 import { v4 as uuidv4 } from 'uuid';
+import { resolvePublishedTask } from './publishedTask.js';
 import logger from '../lib/logger.js';
 import { callPathway } from '../lib/pathwayTools.js';
 import { getPathwayTypeDef, userPathwayInputParameters } from './typeDef.js';
@@ -193,6 +194,16 @@ export const executeWorkspaceResolver = async (_, args, contextValue, info, conf
 
     try {
         contextValue.config = config;
+
+        const task = await resolvePublishedTask(args, contextValue, { pathwayManager });
+        if (task) {
+            info?.cacheControl?.setCacheHint({ maxAge: 0, scope: 'PRIVATE' });
+            return task;
+        }
+        // A retry for a Task must never fall through after unpublishing.
+        if (args.taskRequestId || args.waitForTask === false) {
+            throw new Error('Published Task is unavailable');
+        }
 
         // Get the base pathway from the user
         const pathways = await pathwayManager.getLatestPathways();
@@ -386,7 +397,7 @@ export const getExecuteWorkspaceTypeDefs = () => {
     }
 
     extend type Query {
-        executeWorkspace(userId: String!, pathwayName: String!, ${userPathwayInputParameters}): ExecuteWorkspaceResult
+        executeWorkspace(userId: String!, pathwayName: String!, taskRequestId: String, waitForTask: Boolean, ${userPathwayInputParameters}): ExecuteWorkspaceResult
     }
     `;
 };

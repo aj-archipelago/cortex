@@ -1,7 +1,17 @@
 import test from 'ava';
 import cognitiveSearchTool, {
     resolveToolIndexName,
+    getSearchFilterRecovery,
 } from '../../../pathways/system/entity/tools/sys_tool_cognitive_search.js';
+
+test('SearchIndex explains an unsupported filter field without silently broadening the query', t => {
+    const message = getSearchFilterRecovery("Invalid expression: Could not find a property named 'language' on type 'search.document'.", "language eq 'eng' and date ge 2026-11-14T00:00:00Z");
+    t.regex(message, /does not support the filter field 'language'/);
+    t.regex(message, /Do not repeat the unchanged request/);
+    t.regex(message, /preserving all other query constraints/);
+    t.is(getSearchFilterRecovery('HTTP 429', "language eq 'eng'"), null);
+    t.is(getSearchFilterRecovery("Could not find a property named 'language' on type 'search.document'", ''), null);
+});
 
 test('SearchIndex schema lists valid indexes and rejects invalid index with choices', async (t) => {
     const definition = cognitiveSearchTool.toolDefinition[0].function;

@@ -15,7 +15,7 @@ if ! command -v soffice &> /dev/null && ! command -v libreoffice &> /dev/null; t
 fi
 
 # Check if Python requirements are installed
-if ! python3 -c "import PyPDF2" 2>/dev/null; then
+if ! python3 -c "import pypdf" 2>/dev/null; then
     echo "📦 Installing Python dependencies..."
     pip3 install -r requirements.txt
 fi

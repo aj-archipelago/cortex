@@ -9,6 +9,39 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { handoffCodec, setupIntent } from './handoff.js';
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
+const slugifyKey = (value, maxLen = 20) =>
+    String(value || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, maxLen);
+
+function buildCompanionServerKey(device, server, usedKeys) {
+    let base;
+    if (server.type === 'computer') {
+        base = 'computer_desktop';
+    } else if (server.type === 'shell') {
+        base = 'computer_shell';
+    } else if (server.type === 'files') {
+        base = 'computer_files';
+    } else {
+        const slug = slugifyKey(server.name, 20);
+        base = slug ? `computer_${slug}` : 'computer';
+    }
+    if (!usedKeys.has(base)) {
+        usedKeys.add(base);
+        return base;
+    }
+    const deviceSlug = slugifyKey(device.name, 10);
+    const withDevice = deviceSlug ? `${base}_${deviceSlug}` : '';
+    if (withDevice && !usedKeys.has(withDevice)) {
+        usedKeys.add(withDevice);
+        return withDevice;
+    }
+    const fallback = `${base}_${hash(`${device.id}:${server.id}`).slice(0, 4)}`;
+    usedKeys.add(fallback);
+    return fallback;
+}
 const secret = () => randomBytes(32).toString('base64url');
 const MAX_BYTES = 4 * 1024 * 1024;
 const ID = /^[a-zA-Z0-9_-]{1,80}$/;
@@ -41,11 +74,63 @@ const equal = (a, b) =>
 
 // Redis owns authorization and presence. Pub/sub routes to the replica holding
 // the outbound device socket; no load-balancer affinity is required.
+async function defaultEvaluateShell(cortexUrl, payload) {
+    if (!cortexUrl) {
+        return {
+            decision: 'ask',
+            risk: 'medium',
+            reason: 'Auto-approve service is not configured; asking for confirmation.',
+            fallback: true,
+        };
+    }
+    const query = `query($command:String!,$cwd:String,$userMessage:String,$sharedFolders:String,$platform:String){sys_companion_shell_approve(command:$command,cwd:$cwd,userMessage:$userMessage,sharedFolders:$sharedFolders,platform:$platform){result errors}}`;
+    const response = await fetch(cortexUrl, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+            query,
+            variables: {
+                command: payload.command,
+                cwd: payload.cwd || '',
+                userMessage: payload.userMessage || '',
+                sharedFolders: Array.isArray(payload.sharedFolders)
+                    ? payload.sharedFolders.join(', ')
+                    : '',
+                platform: payload.platform || '',
+            },
+        }),
+    });
+    if (!response.ok) throw new Error('Evaluator HTTP error');
+    const jsonBody = await response.json();
+    const raw = jsonBody?.data?.sys_companion_shell_approve?.result;
+    if (!raw) throw new Error('Empty evaluator response');
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    const decision = ['approve', 'ask', 'deny'].includes(parsed?.decision)
+        ? parsed.decision
+        : 'ask';
+    const risk = ['low', 'medium', 'high'].includes(parsed?.risk)
+        ? parsed.risk
+        : decision === 'approve'
+          ? 'low'
+          : decision === 'deny'
+            ? 'high'
+            : 'medium';
+    return {
+        decision,
+        risk,
+        reason: String(parsed?.reason || '').slice(0, 300),
+    };
+}
+
 export async function createRelay({
     redis,
     adminKey,
     namespace = 'companion',
     rpcTimeout = 120000,
+    cortexUrl = process.env.CORTEX_GRAPHQL_API_URL || '',
+    evaluateShell,
 }) {
     if (!adminKey || adminKey.length < 32)
         throw new Error(
@@ -117,6 +202,15 @@ export async function createRelay({
                     clearTimeout(request.timer);
                     request.resolve(message);
                 }
+            } else if (message.kind === 'progress') {
+                const request = pending.get(message.id);
+                if (request?.onProgress) {
+                    try {
+                        request.onProgress(message);
+                    } catch {
+                        /* ignore progress listener errors */
+                    }
+                }
             } else if (message.kind === 'revoke') {
                 sockets.get(message.deviceId)?.ws.close(4001, 'Disconnected');
             } else if (message.kind === 'request') {
@@ -155,7 +249,7 @@ export async function createRelay({
     });
     await subscriber.subscribe(channel);
 
-    async function rpc(deviceId, serverId, method, params) {
+    async function rpc(deviceId, serverId, method, params, { onProgress } = {}) {
         const presence = await get(`presence:${deviceId}`);
         if (!presence) throw fail(409, 'Computer is offline');
         const id = randomUUID();
@@ -169,7 +263,7 @@ export async function createRelay({
                     ),
                 );
             }, rpcTimeout);
-            pending.set(id, { resolve, reject, timer });
+            pending.set(id, { resolve, reject, timer, onProgress });
         });
         try {
             const delivered = await redis.publish(
@@ -241,6 +335,64 @@ export async function createRelay({
                 return json(res, d.owner ? 200 : 202, {
                     paired: Boolean(d.owner),
                 });
+            }
+            if (path === '/v1/shell/evaluate' && req.method === 'POST') {
+                if (req.headers.origin)
+                    throw fail(403, 'Native companion required');
+                const device = await deviceAuth(bearer(req));
+                if (!device.owner) throw fail(401, 'Pairing required');
+                await rateLimit(`eval:${device.id}`, 60, 60);
+                const data = await body(req);
+                if (
+                    typeof data.command !== 'string' ||
+                    !data.command.trim() ||
+                    data.command.length > 16384
+                )
+                    throw fail(400, 'Invalid command');
+                const payload = {
+                    command: data.command,
+                    cwd: String(data.cwd || '').slice(0, 1024),
+                    userMessage: String(data.userMessage || '').slice(0, 300),
+                    sharedFolders: Array.isArray(data.sharedFolders)
+                        ? data.sharedFolders
+                              .filter((f) => typeof f === 'string')
+                              .slice(0, 50)
+                              .map((f) => f.slice(0, 512))
+                        : [],
+                    platform: String(data.platform || '').slice(0, 40),
+                };
+                try {
+                    const rawResult = evaluateShell
+                        ? await evaluateShell(payload, device)
+                        : await defaultEvaluateShell(cortexUrl, payload);
+                    const decision = ['approve', 'ask', 'deny'].includes(
+                        rawResult?.decision,
+                    )
+                        ? rawResult.decision
+                        : 'ask';
+                    const risk = ['low', 'medium', 'high'].includes(
+                        rawResult?.risk,
+                    )
+                        ? rawResult.risk
+                        : decision === 'approve'
+                          ? 'low'
+                          : decision === 'deny'
+                            ? 'high'
+                            : 'medium';
+                    return json(res, 200, {
+                        decision,
+                        risk,
+                        reason: String(rawResult?.reason || '').slice(0, 300),
+                        ...(rawResult?.fallback ? { fallback: true } : {}),
+                    });
+                } catch {
+                    return json(res, 200, {
+                        decision: 'ask',
+                        risk: 'medium',
+                        reason: 'Auto-approve unavailable; asking for confirmation.',
+                        fallback: true,
+                    });
+                }
             }
             if (path === '/v1/handoff/complete' && req.method === 'POST') {
                 if (req.headers.origin)
@@ -454,6 +606,7 @@ export async function createRelay({
                 if (path === '/v1/admin/config') {
                     const devices = await listDevices(owner);
                     const config = {};
+                    const usedKeys = new Set();
                     for (const d of devices) {
                         if (!d.online) continue;
                         const token = secret();
@@ -468,16 +621,21 @@ export async function createRelay({
                             'EX',
                             3600,
                         );
-                        for (const s of d.servers)
-                            config[
-                                `local-${hash(`${d.id}:${s.id}`).slice(0, 12)}`
-                            ] = {
+                        for (const s of d.servers) {
+                            const serverKey = buildCompanionServerKey(
+                                d,
+                                s,
+                                usedKeys,
+                            );
+                            config[serverKey] = {
                                 type: 'local-companion',
                                 deviceId: d.id,
                                 serverId: s.id,
+                                ...(s.type ? { serverType: s.type } : {}),
                                 name: `${s.name} (${d.name})`,
                                 token,
                             };
+                        }
                     }
                     return json(res, 200, { config });
                 }
@@ -497,6 +655,54 @@ export async function createRelay({
                 if (!['tools/list', 'tools/call'].includes(data.method))
                     throw fail(400, 'Unsupported method');
                 await rateLimit(`rpc:${grant.deviceId}`, 120, 60);
+                if (req.headers['x-companion-progress'] === '1') {
+                    res.writeHead(200, {
+                        'Content-Type': 'application/x-ndjson',
+                        'Cache-Control': 'no-store',
+                    });
+                    try {
+                        const rpcResult = await rpc(
+                            data.deviceId,
+                            data.serverId,
+                            data.method,
+                            data.params,
+                            {
+                                onProgress(event) {
+                                    if (!res.writableEnded) {
+                                        res.write(
+                                            `${JSON.stringify({
+                                                type: 'progress',
+                                                status: event.status,
+                                                userMessage: event.userMessage,
+                                                command: event.command,
+                                                cwd: event.cwd,
+                                                reason: event.reason,
+                                            })}\n`,
+                                        );
+                                    }
+                                },
+                            },
+                        );
+                        if (!res.writableEnded) {
+                            res.end(
+                                `${JSON.stringify({ type: 'result', result: rpcResult })}\n`,
+                            );
+                        }
+                    } catch (rpcError) {
+                        if (!res.writableEnded) {
+                            res.end(
+                                `${JSON.stringify({
+                                    type: 'error',
+                                    status: rpcError.status || 503,
+                                    error: rpcError.status
+                                        ? rpcError.message
+                                        : 'Companion service unavailable',
+                                })}\n`,
+                            );
+                        }
+                    }
+                    return;
+                }
                 return json(
                     res,
                     200,
@@ -569,7 +775,21 @@ export async function createRelay({
                         )
                             throw new Error();
                         ids.add(s.id);
-                        return { id: s.id, name: s.name.slice(0, 100) };
+                        const serverType = [
+                            'files',
+                            'shell',
+                            'computer',
+                            'stdio',
+                            'streamable-http',
+                            'sse',
+                        ].includes(s.type)
+                            ? s.type
+                            : undefined;
+                        return {
+                            id: s.id,
+                            name: s.name.slice(0, 100),
+                            ...(serverType ? { type: serverType } : {}),
+                        };
                     });
                     // Do not resurrect a device revoked while its handshake was in flight.
                     const saved = await redis.eval(
@@ -584,6 +804,36 @@ export async function createRelay({
                     entry.ready = true;
                     clearTimeout(helloTimer);
                     ws.send(JSON.stringify({ type: 'ready' }));
+                } else if (
+                    message.type === 'progress' &&
+                    message.id &&
+                    entry.requests.has(message.id)
+                ) {
+                    const request = entry.requests.get(message.id);
+                    await redis.publish(
+                        request.replyTo,
+                        JSON.stringify({
+                            kind: 'progress',
+                            id: message.id,
+                            status: String(message.status || '').slice(0, 64),
+                            userMessage:
+                                typeof message.userMessage === 'string'
+                                    ? message.userMessage.slice(0, 300)
+                                    : '',
+                            command:
+                                typeof message.command === 'string'
+                                    ? message.command.slice(0, 300)
+                                    : '',
+                            cwd:
+                                typeof message.cwd === 'string'
+                                    ? message.cwd.slice(0, 300)
+                                    : '',
+                            reason:
+                                typeof message.reason === 'string'
+                                    ? message.reason.slice(0, 300)
+                                    : '',
+                        }),
+                    );
                 } else if (message.id && entry.requests.has(message.id)) {
                     const request = entry.requests.get(message.id);
                     entry.requests.delete(message.id);

@@ -52,6 +52,28 @@ test('10,000 definitions use bounded pages, exact permissions and lightweight pr
     t.false(next.entities.some(r => page.entities.some(first => first.id === r.id)));
     t.is((await findAssistantPage(store, 'reader', { limit: 10000 })).entities.length, 100);
 });
+
+test('agent summary discovery skips provisioning, exact counts and preferences while retaining pagination and access checks', async t => {
+    const summaryStore = {
+        _getCollection: async () => ({
+            find: (...args) => collection.find(...args),
+            countDocuments: () => { throw new Error('Summary must not count the directory'); },
+        }),
+        entityPreferences: () => { throw new Error('Summary must not load preferences'); },
+    };
+    const result = await manageColleagues(summaryStore, {
+        userId: 'reader', settings: JSON.stringify({ summary: true, limit: 12 }),
+    }, () => { throw new Error('Summary must not provision the personal assistant'); });
+    const full = await findAssistantPage(store, 'reader', { limit: 12 });
+    t.deepEqual(result.colleagues.map(entity => entity.id), full.entities.map(entity => entity.id));
+    t.is(result.total, null); t.is(result.nextOffset, 12);
+    t.false(result.colleagues.some(entity => 'instructions' in entity || 'memoryContextId' in entity || 'model' in entity));
+    const inaccessible = await manageColleagues(summaryStore, {
+        userId: 'outsider', settings: JSON.stringify({ summary: true, ids: ['assistant-9998'] }),
+    });
+    t.deepEqual(inaccessible.colleagues, []);
+    t.is(inaccessible.nextOffset, null);
+});
 test('search is literal, filters run before pagination, and exact IDs can sit beyond page one', async t => {
     t.deepEqual((await findAssistantPage(store, 'reader', { query: '[a.*]' })).entities.map(r => r.id), ['literal']);
     const filtered = await findAssistantPage(store, 'reader', { query: 'fact checking', access: 'mine', status: 'active', descending: true });
@@ -98,4 +120,67 @@ test('entity cache stays bounded and an evicted definition remains accessible', 
     t.is(cached._cacheTimestamps.size, 512);
     t.false(cached._entityCache.has('assistant-0'));
     t.is((await cached.getEntity('assistant-0')).id, 'assistant-0');
+});
+
+ test('newly created owned specialists are immediately discoverable beyond the alphabetical first page', async t => {
+    const isolated = client.db('fresh_directory_test').collection('entities');
+    const old = Array.from({ length: 30 }, (_, i) => ({ id: `old-${i}`, name: `A specialist ${i}`, kind: 'colleague', colleagueOwnerId: 'owner', assocUserIds: ['owner'], colleagueStatus: 'active', createdAt: new Date('2026-01-01') }));
+    await isolated.insertMany(old.map(record => ({ ...record })));
+    const freshStore = { _getCollection: async () => isolated, entityPreferences: async () => client.db('fresh_directory_test').collection('preferences') };
+    t.is((await findAssistantPage(freshStore, 'owner', { limit: 12 })).total, 30);
+    await isolated.insertMany([
+        { ...old[0], id: 'new-designer', name: 'Z Presentation Designer', description: 'Presentation design', createdAt: new Date('2026-10-22') },
+        { ...old[0], id: 'new-private', name: 'Private designer', colleagueOwnerId: 'other', assocUserIds: ['other'], createdAt: new Date('2026-10-23') },
+        { ...old[0], id: 'new-paused', name: 'Paused designer', colleagueStatus: 'paused', createdAt: new Date('2026-10-23') },
+        { ...old[0], id: 'new-archived', name: 'Archived designer', colleagueStatus: 'archived', createdAt: new Date('2026-10-23') },
+    ]);
+    t.false((await findAssistantPage(freshStore, 'owner', { limit: 12 })).entities.some(e => e.id === 'new-designer'));
+    const page = await manageColleagues(freshStore, { userId: 'owner', settings: JSON.stringify({ limit: 12, access: 'mine', status: 'active', sort: 'createdAt', descending: true }) });
+    t.is(page.colleagues[0].id, 'new-designer');
+    t.deepEqual(page.colleagues[0].createdAt, new Date('2026-10-22'));
+    t.true(page.colleagues[0].isOwner);
+    t.is(page.total, 31);
+    t.is(page.nextOffset, 12);
+    t.deepEqual((await findAssistantPage(freshStore, 'owner', { query: 'presentation', status: 'active' })).entities.map(e => e.id), ['new-designer']);
+ });
+
+test('browse pages partition only visible assistants and promote intentional selections across pages', async t => {
+    const entries = client.db('browse_test').collection('entities');
+    const role = (id, owner, fields = {}) => ({
+        id, name: id, description: 'Desk role', kind: 'colleague',
+        colleagueOwnerId: owner, assocUserIds: [owner], ...fields,
+    });
+    await entries.insertMany([
+        { id: 'personal', name: 'Z personal', personalOwnerId: 'me', assocUserIds: ['me'] },
+        role('manual', 'me', { assistantOrigin: 'manual' }), role('requested', 'me', { assistantOrigin: 'requested' }),
+        role('old', 'me'), role('team', 'me', { assistantOrigin: 'team' }),
+        role('public', 'other', { assistantVisibility: 'public' }),
+        role('both', 'other', { assistantVisibility: 'public', assistantAccess: [{ userId: 'me' }] }),
+        role('shared', 'other', { assistantAccess: [{ userId: 'me' }] }),
+        role('private', 'other'), role('archived', 'me', { colleagueStatus: 'archived' }),
+        { id: 'catalog', name: 'Catalog', assocUserIds: [] },
+        { id: 'scoped', name: 'Scoped', assocUserIds: ['me'] },
+    ]);
+    const page = (group, options = {}) => findAssistantPage({ _getCollection: () => entries }, 'me', { group, ...options });
+    const ids = p => p.entities.map(row => row.id);
+    const featured = await page('featured');
+    t.deepEqual(featured.groups, { team: 1, public: 2 });
+    t.is(featured.total, 7);
+    t.is(ids(featured)[0], 'personal');
+    t.deepEqual(ids(await page('team')), ['team']);
+    t.deepEqual(ids(await page('public')).sort(), ['catalog', 'public']);
+    const options = { limit: 2, recentIds: ['private', 'team', 'archived', 'public'] };
+    const all = [];
+    let offset = 0;
+    do {
+        const result = await page('featured', { ...options, offset });
+        t.deepEqual(result.groups, { team: 0, public: 1 });
+        all.push(...ids(result));
+        offset = result.nextOffset;
+    } while (offset !== null);
+    t.deepEqual(all.slice(0, 3), ['personal', 'team', 'public']);
+    t.deepEqual(all.slice(3).sort(), ['both', 'manual', 'old', 'requested', 'scoped', 'shared']);
+    t.is((await page('featured', { query: 'Desk role' })).total, 7);
+    t.is((await page(undefined)).total, 10);
+    t.throws(() => directoryOptions({ recentIds: Array(13).fill('a') }));
 });

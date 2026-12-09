@@ -23,7 +23,8 @@ test('encrypted checkpoint carries an inventory, restores exact files and reject
             else metadata = event.metadata;
         });
         const keyBase64 = Buffer.alloc(32, 7).toString('base64');
-        const checkpoint = await uploadStreamingBackupToUrl('https://storage.test/archive', {}, { algorithm: 'aes-256-gcm', keyBase64 });
+        const archiveUrl = 'https://checkpointfixture.blob.core.windows.net/checkpoints/archive';
+        const checkpoint = await uploadStreamingBackupToUrl(archiveUrl, {}, { algorithm: 'aes-256-gcm', keyBase64 });
         assert.equal(checkpoint.error, undefined);
         assert.equal(checkpoint.inventory.fileCount, 2);
         assert.deepEqual(JSON.parse(Buffer.from(metadata.checkpointInventory, 'base64').toString()), checkpoint.inventory);
@@ -31,17 +32,17 @@ test('encrypted checkpoint carries an inventory, restores exact files and reject
         await fs.mkdir(process.env.WORKSPACE_DIR);
         global.fetch = async () => new Response(Buffer.concat(chunks));
         const encryption = { ...checkpoint.encryption, keyBase64 };
-        const restored = await restoreBackupFromUrlEncrypted('https://storage.test/archive', encryption, checkpoint.inventory);
+        const restored = await restoreBackupFromUrlEncrypted(archiveUrl, encryption, checkpoint.inventory);
         assert.equal(restored.error, undefined);
         assert.equal(await fs.readFile(process.env.WORKSPACE_DIR + '/README.md', 'utf8'), 'verified recovery');
-        const rejected = await restoreBackupFromUrlEncrypted('https://storage.test/archive', encryption, { ...checkpoint.inventory, structureHash: '0'.repeat(64) });
+        const rejected = await restoreBackupFromUrlEncrypted(archiveUrl, encryption, { ...checkpoint.inventory, structureHash: '0'.repeat(64) });
         assert.match(rejected.error, /inventory does not match/);
         let committed = false;
         __testables.setBlockUploadRunnerForTest(async event => {
             if (event.type === 'block') await fs.writeFile(process.env.WORKSPACE_DIR + '/changed-during-backup', 'new');
             else committed = true;
         });
-        const unstable = await uploadStreamingBackupToUrl('https://storage.test/archive', {}, { algorithm: 'aes-256-gcm', keyBase64 });
+        const unstable = await uploadStreamingBackupToUrl(archiveUrl, {}, { algorithm: 'aes-256-gcm', keyBase64 });
         assert.match(unstable.error, /changed during backup/);
         assert.equal(committed, false);
         console.log('roundtrip verified');

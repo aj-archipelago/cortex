@@ -11,7 +11,9 @@ from playwright.async_api import async_playwright, TimeoutError as PlaywrightTim
 import trafilatura
 from typing import Union, Dict, Any, Tuple, Optional
 import shutil
-from aiohttp import web # Added for local server
+from aiohttp import web
+from egress_proxy import PublicEgressProxy, validate_url
+from scrape_runner import runner, ScrapeUnavailable, result_status
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
 
@@ -231,11 +233,13 @@ async def _task_capture_screenshot(page, context, start_time: float) -> Tuple[Op
 
 
 async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = True) -> dict:
+    await validate_url(url)
     operation_start_time = time.time()
     logging.info(f"SCRAPE START for {url}") # Log start of function execution
 
     screenshot_bytes = None
     extracted_text = None
+    document_url = None
     error_message = None
     timed_out_early = False
     temp_data_dir_obj = None
@@ -243,6 +247,7 @@ async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = T
     browser = None
     context = None
     page = None
+    egress_proxy = None
 
     try:
         temp_data_dir_obj = tempfile.TemporaryDirectory()
@@ -258,12 +263,16 @@ async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = T
         logging.info("Playwright started successfully.")
 
         logging.info("Attempting to launch Chromium browser...")
+        egress_proxy = await PublicEgressProxy().__aenter__()
         browser = await playwright_instance.chromium.launch(
             headless=True,
+            chromium_sandbox=True,
+            executable_path=os.environ.get("CORTEX_BROWSER_EXECUTABLE_PATH"),
+            proxy={"server": egress_proxy.url},
             args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--ignore-certificate-errors",
+                "--proxy-bypass-list=<-loopback>",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--disable-quic",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
             ]
@@ -272,10 +281,19 @@ async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = T
 
         logging.info("Attempting to create browser context...")
         context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
+            accept_downloads=False,
+            service_workers="block",
+            ignore_https_errors=False,
             viewport={"width": 1280, "height": 720}, 
             locale="en-US",
         )
+        async def restrict_request(route):
+            if route.request.url.startswith(("http://", "https://")):
+                await route.continue_()
+            else:
+                await route.abort("blockedbyclient")
+
+        await context.route("**/*", restrict_request)
         logging.info("Browser context created successfully.")
         
         logging.info("Attempting to create new page...")
@@ -312,9 +330,33 @@ async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = T
             error_message = f"Error navigating to URL: {e_get}"
             raise
 
+        # Capture a loaded article before scrolling can open an adjacent story.
+        # page.url includes legitimate navigation redirects.
+        document_url = page.url
+        try:
+            ready = await asyncio.wait_for(page.evaluate("""() => {
+                const articles = document.querySelectorAll('article');
+                const article = articles.length === 1 && articles[0].querySelector('h1') ? articles[0] : null;
+                return {
+                    url: location.href,
+                    text: document.body?.innerText || '',
+                    article: article?.innerText?.trim() || '',
+                    mainLength: (document.querySelector('article, main, [role="main"]')?.innerText || '').trim().length,
+                    hasScripts: Boolean(document.querySelector('script[src], script[type="module"]')),
+                    busy: Boolean(document.querySelector('[aria-busy="true"]'))
+                };
+            }"""), timeout=1)
+        except (asyncio.TimeoutError, PlaywrightError):
+            ready = {}
+        article_ready = bool(ready.get('article') and not ready['busy'])
+        if ready and not should_screenshot and not ready['busy']:
+            initial_text = ready['article'] or ready['text'].strip()
+            if article_ready or (len(initial_text) >= 200 and (not ready['hasScripts'] or ready['mainLength'] >= 200)):
+                return {"url": ready['url'], "text": initial_text, "error": None, "extraction": "domcontentloaded"}
+
         # Scrolling (Sequential while loop)
         scrolled = False
-        if not timed_out_early and get_remaining_time(operation_start_time) > MIN_TIME_FOR_STEP * 5: 
+        if not article_ready and not timed_out_early and get_remaining_time(operation_start_time) > MIN_TIME_FOR_STEP * 5:
             logging.info("Attempting to scroll page (while loop)...")
             try:
                 last_height = await page.evaluate("document.body.scrollHeight")
@@ -420,7 +462,10 @@ async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = T
         if not timed_out_early:
             logging.info("Starting parallel execution of text extraction and screenshot tasks...")
             tasks_to_run = []
-            tasks_to_run.append(_task_extract_text(page, operation_start_time))
+            if article_ready:
+                tasks_to_run.append(asyncio.sleep(0, result=(ready['article'], None)))
+            else:
+                tasks_to_run.append(_task_extract_text(page, operation_start_time))
             if should_screenshot:
                 tasks_to_run.append(_task_capture_screenshot(page, context, operation_start_time))
             else:
@@ -477,6 +522,12 @@ async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = T
     finally:
         logging.info("Entering main finally block for cleanup...")
         if page and not page.is_closed():
+            final_url = page.url
+            if document_url and final_url.split('#', 1)[0] != document_url.split('#', 1)[0]:
+                extracted_text = screenshot_bytes = None
+                error_message = "The page changed during capture. The requested document could not be verified."
+            if final_url.startswith(('https://', 'http://')):
+                document_url = final_url
             try: 
                  await page.close()
                  logging.info("Playwright page closed in finally block.")
@@ -487,12 +538,14 @@ async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = T
         if browser:
             try: await browser.close()
             except Exception as e_brws: logging.warning(f"Error closing Playwright browser: {e_brws}")
+        if egress_proxy:
+            await egress_proxy.__aexit__(None, None, None)
         if playwright_instance:
             try: await playwright_instance.stop()
             except Exception as e_pw_stop: logging.warning(f"Error stopping Playwright: {e_pw_stop}")
         
         if temp_data_dir_obj:
-            time.sleep(0.5)
+            await asyncio.sleep(0.05)
             try:
                 temp_data_dir_obj.cleanup()
                 logging.info(f"Successfully cleaned up temporary data directory: {temp_data_dir_obj.name}")
@@ -523,7 +576,7 @@ async def scrape_and_screenshot_playwright(url: str, should_screenshot: bool = T
         final_error_message += "; Text also failed to extract."
 
     final_response = {
-        "url": url,
+        "url": document_url or url,
         "text": extracted_text or "",
         "error": final_error_message
     }
@@ -556,7 +609,7 @@ async def http_scrape_trigger(req: func.HttpRequest) -> func.HttpResponse:
     if not url:
         logging.info("Attempting to read URL from JSON body.")
         try:
-            req_body = await req.get_json()
+            req_body = req.get_json()
             if req_body:
                 url = req_body.get('url')
                 if url:
@@ -582,17 +635,19 @@ async def http_scrape_trigger(req: func.HttpRequest) -> func.HttpResponse:
             if not url.startswith(('http://', 'https://')):
                  raise ValueError("Invalid URL format. Must start with http:// or https://")
 
-            result_data = await scrape_and_screenshot_playwright(url, should_screenshot=take_screenshot)
-            
-            status_code = 200
-            if result_data.get("error") and "timed out" in result_data.get("error", "").lower():
-                 pass 
+            await validate_url(url)
+            result_data = await runner.scrape(url, take_screenshot)
+            status_code = result_status(result_data)
 
             return func.HttpResponse(
                 json.dumps(result_data),
                 mimetype="application/json",
                 status_code=status_code 
             )
+        except ScrapeUnavailable as error:
+             return func.HttpResponse(json.dumps({"url": url, "text": "", "error": str(error), "code": error.code}),
+                                      mimetype="application/json", status_code=error.status,
+                                      headers={"Retry-After": "1"} if error.status == 503 else {})
         except ValueError as ve:
              logging.error(f"Invalid URL provided: {ve}")
              return func.HttpResponse(
@@ -656,10 +711,13 @@ async def handle_aiohttp_request(request: web.Request) -> web.Response:
             if not url.startswith(('http://', 'https://')):
                 raise ValueError("Invalid URL format. Must start with http:// or https://")
 
-            result_data = await scrape_and_screenshot_playwright(url, should_screenshot=take_screenshot)
-            
-            status_code = 200
-            return web.json_response(result_data, status=status_code)
+            await validate_url(url)
+            result_data = await runner.scrape(url, take_screenshot)
+            return web.json_response(result_data, status=result_status(result_data))
+        except ScrapeUnavailable as error:
+            return web.json_response({"url": url, "text": "", "error": str(error), "code": error.code},
+                                     status=error.status,
+                                     headers={"Retry-After": "1"} if error.status == 503 else {})
         except ValueError as ve:
             logging.error(f"Invalid URL provided to aiohttp server: {ve}")
             return web.json_response({"url": url, "error": str(ve)}, status=400)
@@ -682,10 +740,12 @@ async def main_server():
     aiohttp_app = web.Application()
     aiohttp_app.router.add_post('/scrape', handle_aiohttp_request)
     aiohttp_app.router.add_get('/scrape', handle_aiohttp_request)
+    aiohttp_app.router.add_post('/api/scrape', handle_aiohttp_request)
+    aiohttp_app.router.add_get('/api/scrape', handle_aiohttp_request)
 
-    runner = web.AppRunner(aiohttp_app)
-    await runner.setup()
-    site = web.TCPSite(runner, '0.0.0.0', port)
+    app_runner = web.AppRunner(aiohttp_app, handler_cancellation=True)
+    await app_runner.setup()
+    site = web.TCPSite(app_runner, '0.0.0.0', port)
     await site.start()
     logging.info(f"aiohttp server started on http://0.0.0.0:{port}/scrape")
     print(f"======== Running on http://0.0.0.0:{port}/scrape ========")
@@ -696,7 +756,7 @@ async def main_server():
     except KeyboardInterrupt:
         logging.info("Server shutting down...")
     finally:
-        await runner.cleanup()
+        await app_runner.cleanup()
         logging.info("Server stopped.")
 
 if __name__ == "__main__":

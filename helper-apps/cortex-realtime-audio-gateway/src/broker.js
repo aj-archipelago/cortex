@@ -1,6 +1,29 @@
 import crypto from 'crypto';
+import { DefaultAzureCredential, ManagedIdentityCredential } from '@azure/identity';
 import Redis from 'ioredis';
 import WebSocket, { WebSocketServer } from 'ws';
+
+const AZURE_COGNITIVE_SERVICES_SCOPE = 'https://cognitiveservices.azure.com/.default';
+let cachedManagedIdentityCredential = null;
+let cachedDefaultAzureCredential = null;
+
+function usesAzureEntraAuth(env = process.env, apiKey = '') {
+    return (
+        String(env.AZURE_REALTIME_AUTH_MODE || '').toLowerCase() === 'entra' ||
+        (!hasUsableSecret(apiKey) && Boolean(env.WEBSITE_INSTANCE_ID))
+    );
+}
+
+async function getAzureEntraAccessToken(env = process.env) {
+    const credential = env.WEBSITE_INSTANCE_ID
+        ? (cachedManagedIdentityCredential ||= new ManagedIdentityCredential())
+        : (cachedDefaultAzureCredential ||= new DefaultAzureCredential());
+    const accessToken = await credential.getToken(AZURE_COGNITIVE_SERVICES_SCOPE);
+    if (!accessToken?.token) {
+        throw new Error('Azure credential returned no access token');
+    }
+    return accessToken.token;
+}
 
 const DEFAULT_REALTIME_PATH = '/openai/v1/realtime';
 const DEFAULT_TRANSLATE_PATH = '/openai/v1/realtime/translations';
@@ -248,14 +271,20 @@ function getRealtimeCapabilitySettings({
     const modelName = getCapabilityDeployment(capability, env);
     const transcriptionModel = getCapabilityDeployment('transcribe', env);
     const apiKey = getAzureRealtimeApiKey(env);
+    const useEntraAuth = usesAzureEntraAuth(env, apiKey);
 
     return {
         capability,
-        available: Boolean(endpointUrl && modelName && hasUsableSecret(apiKey)),
+        available: Boolean(
+            endpointUrl &&
+                modelName &&
+                (useEntraAuth || hasUsableSecret(apiKey)),
+        ),
         endpoint: endpointUrl ? { url: endpointUrl } : null,
         modelName,
         transcriptionModel,
         apiKey,
+        useEntraAuth,
     };
 }
 
@@ -1119,7 +1148,7 @@ function registerRealtimeAudioGateway({
             closeAzureWithTimeout();
         };
 
-        const startAzureSession = ({ authorization, options }) => {
+        const startAzureSession = async ({ authorization, options }) => {
             if (
                 wsServer.realtimeAudioActiveSessionCount >=
                 getMaxActiveSessions(env)
@@ -1134,11 +1163,17 @@ function registerRealtimeAudioGateway({
             if (authTimer) clearTimeout(authTimer);
 
             try {
+                const authHeader = settings.useEntraAuth
+                    ? { Authorization: `Bearer ${await getAzureEntraAccessToken(env)}` }
+                    : { 'api-key': settings.apiKey };
+                if (clientClosed || clientWs.readyState !== WebSocket.OPEN) {
+                    return;
+                }
                 azureWs = new WebSocketClient(buildAzureRealtimeUrl(settings), {
                     maxPayload: MAX_CLIENT_BUFFERED_AMOUNT,
                     handshakeTimeout: getAzureHandshakeTimeoutMs(env),
                     headers: {
-                        'api-key': settings.apiKey,
+                        ...authHeader,
                         'OpenAI-Safety-Identifier': getSafetyIdentifier(
                             authorization?.sub,
                             capability,

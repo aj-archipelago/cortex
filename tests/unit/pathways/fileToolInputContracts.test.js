@@ -27,14 +27,12 @@ test('analyze file requires fileAccessPlan for file lookup', async t => {
 });
 
 test('view images requires fileAccessPlan for file lookup', async t => {
-    await t.throwsAsync(
-        viewImageTool.executePathway({
-            args: {
-                files: ['diagram.png'],
-            },
-        }),
-        { message: 'fileAccessPlan is required' },
-    );
+    const result = JSON.parse(await viewImageTool.executePathway({
+        args: {
+            files: ['diagram.png'],
+        },
+    }));
+    t.regex(result.error, /No file access scope is available for ViewImages/i);
 });
 
 test('view images declares tool cost and file access wording', t => {

@@ -26,7 +26,7 @@ export default {
                 const optimizerResult = await callPathway('media_prompt_assistant', {
                     prompt: finalPrompt,
                     mediaType: 'image',
-                    model: args.model || 'gemini-flash-31-image',
+                    model: args.model || resolver.pathway.model,
                     references: inputImages,
                     referenceCount: inputImages.length,
                     hasInputImages: inputImages.length > 0

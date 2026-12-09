@@ -5,6 +5,16 @@ import videoAvatarPathway from "../../../pathways/video_avatar.js";
 import videoDreamactorPathway from "../../../pathways/video_dreamactor.js";
 import videoUpscalerPathway from "../../../pathways/video_upscaler.js";
 
+test("media_generate rejects Veo image/video combinations without dropping selected inputs", (t) => {
+    for (const role of [undefined, "reference", "start_frame", "end_frame"]) {
+        const error = t.throws(() => PARAM_MAPPERS.video_veo({
+            model: "veo-3.1-lite-generate", inputImageRoles: role ? [role] : [],
+        }, ["gs://bucket/asset.png"], ["gs://bucket/base.mp4"]));
+        t.is(error.code, "VEO_INCOMPATIBLE_INPUTS");
+        t.is(error.status, 400);
+    }
+});
+
 test("direct Replicate media pathways execute one prompt even when text is empty", (t) => {
     t.deepEqual(imageUpscalerPathway.prompt, ["{{{text}}}"]);
     t.deepEqual(videoAvatarPathway.prompt, ["{{{text}}}"]);

@@ -6,14 +6,13 @@ import ClaudeAnthropicPlugin from '../../../server/plugins/claudeAnthropicPlugin
 import Gemini15VisionPlugin from '../../../server/plugins/gemini15VisionPlugin.js';
 import GeminiVisionPlugin from '../../../server/plugins/geminiVisionPlugin.js';
 import axios from 'axios';
+import sharp from 'sharp';
 
 const originalAxiosHead = axios.head;
 const originalAxiosGet = axios.get;
-const sampleJpegBuffer = Buffer.concat([
-    Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
-    Buffer.alloc(256, 0),
-    Buffer.from([0xff, 0xd9]),
-]);
+const sampleJpegBuffer = await sharp({
+    create: { width: 2, height: 2, channels: 3, background: { r: 255, g: 0, b: 0 } },
+}).jpeg().toBuffer();
 const samplePdfBuffer = Buffer.concat([
     Buffer.from('%PDF-1.4\n'),
     Buffer.alloc(256, 65),
@@ -69,7 +68,7 @@ const createPlugins = () => ({
 });
 
 // Sample base64 image data
-const sampleBase64Image = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAA...';
+const sampleBase64Image = `data:image/jpeg;base64,${sampleJpegBuffer.toString('base64')}`;
 const sampleHttpImageUrl = 'https://static.toiimg.com/thumb/msid-102827471,width-1280,height-720,resizemode-4/102827471.jpg';
 
 const singleImageMessage = (text, url) => [
@@ -293,7 +292,7 @@ test('Pathological cases', async (t) => {
     t.is(claudeMessages[2].content[0].text, 'How are you?');
     t.is(claudeMessages[2].content[1].text, 'What\'s this?');
     t.is(claudeMessages[2].content[2].type, 'image');
-    t.true(claudeMessages[2].content[2].source.data.startsWith('/9j/4AAQ'));
+    t.true(claudeMessages[2].content[2].source.data.startsWith('/9j/'));
     t.is(claudeMessages[2].content[3].text, 'Another question');
 
     // Test Gemini conversion

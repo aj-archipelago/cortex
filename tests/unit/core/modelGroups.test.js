@@ -1,7 +1,7 @@
 import test from 'ava';
 import sinon from 'sinon';
 import { config } from '../../../config.js';
-import { pickGroupMember, modelEndpoints, resolveModelName } from '../../../lib/requestExecutor.js';
+import { pickGroupMember, modelEndpoints, resolveModelName, resolveModelGroupSelection } from '../../../lib/requestExecutor.js';
 
 let configStub;
 
@@ -135,4 +135,55 @@ test.serial('resolveModelName passes through unknown names unchanged', (t) => {
     configStub.withArgs('modelRedirects').returns({});
     configStub.withArgs('modelGroups').returns({ 'fast-tier': { members: ['m-a'] } });
     t.is(resolveModelName('not-a-group'), 'not-a-group');
+});
+
+test.serial('pickGroupMember priority selection strictly respects member order and skips unhealthy fallbacks', (t) => {
+    seedMember('m-a', { healthy: true, ttfb: 3000 });
+    seedMember('m-b', { healthy: true, ttfb: 300 });
+    seedMember('m-c', { healthy: true, ttfb: 200 });
+    const group = { selection: 'priority', members: ['m-a', 'm-b', 'm-c'] };
+    t.is(pickGroupMember(group), 'm-a');
+
+    seedMember('m-a', { healthy: false, ttfb: 200 });
+    t.is(pickGroupMember(group), 'm-b');
+
+    seedMember('m-b', { healthy: false, ttfb: 200 });
+    t.is(pickGroupMember(group), 'm-c');
+});
+
+test.serial('resolveModelGroupSelection returns per-member reasoningEffort for coding and chat groups', (t) => {
+    seedMember('m-a', { healthy: true, ttfb: 400 });
+    seedMember('m-b', { healthy: true, ttfb: 500 });
+    seedMember('m-c', { healthy: true, ttfb: 600 });
+    configStub.withArgs('modelRedirects').returns({});
+    configStub.withArgs('modelGroups').returns({
+        'cortex-default-coding': {
+            selection: 'priority',
+            defaultReasoningEffort: 'high',
+            members: ['m-a', 'm-b', 'm-c'],
+            memberReasoningEfforts: { 'm-a': 'high', 'm-b': 'high', 'm-c': 'high' },
+        },
+        'cortex-agent-chat': {
+            selection: 'priority',
+            members: ['m-a', 'm-b', 'm-c'],
+            memberReasoningEfforts: { 'm-a': 'medium', 'm-b': 'medium', 'm-c': 'high' },
+        },
+    });
+    t.deepEqual(resolveModelGroupSelection('cortex-default-coding'), {
+        modelName: 'm-a',
+        groupName: 'cortex-default-coding',
+        reasoningEffort: 'high',
+    });
+    t.deepEqual(resolveModelGroupSelection('cortex-agent-chat'), {
+        modelName: 'm-a',
+        groupName: 'cortex-agent-chat',
+        reasoningEffort: 'medium',
+    });
+    seedMember('m-a', { healthy: false });
+    seedMember('m-b', { healthy: false });
+    t.deepEqual(resolveModelGroupSelection('cortex-agent-chat'), {
+        modelName: 'm-c',
+        groupName: 'cortex-agent-chat',
+        reasoningEffort: 'high',
+    });
 });

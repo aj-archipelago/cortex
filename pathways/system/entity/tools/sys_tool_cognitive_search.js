@@ -13,6 +13,14 @@ const INDEX_MAP = {
 const VALID_INDEXES = Object.keys(INDEX_MAP);
 const VALID_INDEXES_MESSAGE = VALID_INDEXES.join(', ');
 
+export function getSearchFilterRecovery(errorMessage, filter) {
+    const field = typeof errorMessage === 'string'
+        ? errorMessage.match(/Could not find a property named '([^']+)' on type 'search\.document'/)?.[1]
+        : null;
+    if (!field || !filter) return null;
+    return `The selected search index does not support the filter field '${field}'. Do not repeat the unchanged request. Correct the unsupported field or clause while preserving all other query constraints.`;
+}
+
 export const resolveToolIndexName = ({ index, indexName } = {}, indexMap = INDEX_MAP) => {
     const logicalIndex = typeof index === 'string' ? index.toLowerCase() : '';
     if (logicalIndex) {
@@ -28,7 +36,7 @@ export const resolveToolIndexName = ({ index, indexName } = {}, indexMap = INDEX
 const SEARCH_PARAMS = {
     text: { type: "string", description: "Search query. Can be a phrase, '*' for all, or AI Search syntax." },
     query: { type: "string", description: "Alias for text. Use either text or query for the search string." },
-    filter: { type: "string", description: "OData filter expression (e.g. 'date ge 2024-02-22T00:00:00Z')" },
+    filter: { type: "string", description: "OData filter expression (e.g. 'date ge 2024-02-22T00:00:00Z'). Use fields supported by the selected index." },
     top: { type: "integer", description: "Number of results (default 50)" },
     titleOnly: { type: "boolean", description: "If true, return titles only without content" },
     userMessage: { type: "string", description: "User-friendly message describing what you're doing" }
@@ -88,6 +96,8 @@ export default {
         };
 
         const getRecoveryMessage = (errorMessage, filter) => {
+            const schemaRecovery = getSearchFilterRecovery(errorMessage, filter);
+            if (schemaRecovery) return schemaRecovery;
             if (hasDateFilterError(errorMessage) && filter) {
                 return `The date filter format is incorrect. Azure Cognitive Search requires dates in ISO 8601 format with time (e.g., 'date ge 2025-11-25T00:00:00Z' instead of 'date ge 2025-11-25'). Please adjust the filter parameter and try again, or try without a date filter.`;
             }
@@ -145,6 +155,15 @@ export default {
             } catch (parseError) {
                 const errorMessage = `Invalid response format from cognitive search: ${parseError.message}`;
                 logger.error(`Failed to parse cognitive search response for index ${toolIndexName}: ${parseError.message}`);
+                return JSON.stringify({
+                    error: errorMessage,
+                    recoveryMessage: getRecoveryMessage(errorMessage, filter)
+                });
+            }
+
+            if (!parsedResponse || typeof parsedResponse !== 'object') {
+                const errorMessage = 'Invalid response format from cognitive search';
+                logger.error(`Failed to parse cognitive search response for index ${toolIndexName}: non-object JSON payload`);
                 return JSON.stringify({
                     error: errorMessage,
                     recoveryMessage: getRecoveryMessage(errorMessage, filter)

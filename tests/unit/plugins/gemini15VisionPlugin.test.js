@@ -18,6 +18,24 @@ const createPlugin = () => {
   return new Gemini15VisionPlugin(pathway, model);
 };
 
+test('YouTube media classification checks the parsed hostname', t => {
+  const plugin = createPlugin();
+  for (const [url, youtube] of [
+    ['https://www.youtube.com/watch?v=abc123', true],
+    ['https://m.youtube.com/watch?v=abc123', true],
+    ['https://youtu.be/abc123', true],
+    ['https://youtube.com.evil.example/video.png', false],
+    ['https://evil.example/youtube.com/video.png', false],
+    ['https://evil.example/?next=youtu.be/abc123', false],
+    ['https://youtube.com@evil.example/video.png', false],
+  ]) {
+    const { modifiedMessages } = plugin.convertMessagesToGemini([{
+      role: 'user', content: [{ type: 'image_url', image_url: { url }, mimeType: 'image/png' }],
+    }]);
+    t.is(modifiedMessages[0].parts[0].fileData.mimeType, youtube ? 'video/youtube' : 'image/png', url);
+  }
+});
+
 const findArrayTypePaths = (schema, path = '$') => {
   if (!schema || typeof schema !== 'object') {
     return [];
@@ -565,4 +583,32 @@ test('processStreamEvent handles UNEXPECTED_TOOL_CALL by closing stream graceful
   t.is(plugin.toolCallsBuffer.length, 0, 'Should clear tool buffer');
 
   delete requestState['test-req-789'];
+});
+
+test('parseResponse flags RECITATION and policy stops as incomplete content_filter instead of silent partial output', t => {
+  const plugin = createPlugin();
+
+  const recitation = plugin.parseResponse({
+    candidates: [{
+      content: { role: 'model', parts: [{ text: 'Opening few words of transcript...' }] },
+      finishReason: 'RECITATION',
+    }],
+    usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 8 },
+  });
+
+  t.is(recitation.finishReason, 'content_filter');
+  t.is(recitation.metadata.geminiFinishReason, 'RECITATION');
+  t.regex(recitation.output_text, /Opening few words of transcript/);
+  t.regex(recitation.output_text, /recitation restrictions; output is incomplete/i);
+
+  const prohibited = plugin.parseResponse({
+    candidates: [{
+      content: { role: 'model', parts: [] },
+      finishReason: 'PROHIBITED_CONTENT',
+    }],
+  });
+
+  t.is(prohibited.finishReason, 'content_filter');
+  t.is(prohibited.metadata.geminiFinishReason, 'PROHIBITED_CONTENT');
+  t.regex(prohibited.output_text, /PROHIBITED_CONTENT.*incomplete/i);
 });

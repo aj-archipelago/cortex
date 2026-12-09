@@ -57,7 +57,7 @@ export async function deleteCatalogFile({ clients, containerOwnerId, records, en
 
 // One paged legacy scan for a whole selection. No cross-request cache or second
 // persistent catalog: current cloud locations remain the identifiers.
-export async function deleteCatalogFiles({ items, scanRecords, commitRecord, ...options }) {
+export async function deleteCatalogFiles({ items, scanRecords, commitRecord, onItemError, ...options }) {
   const byUrl = new Map();
   for (const { clients } of items) {
     for (const client of clients) byUrl.set(storageIdentity(client.url), new Set());
@@ -87,7 +87,8 @@ export async function deleteCatalogFiles({ items, scanRecords, commitRecord, ...
       const result = await deleteCatalogFile({ ...options, clients, entries,
         removeRecord: key => commit(key, null), saveRecord: commit });
       results.push({ blobPath, deleted: result.found, status: result.found ? 200 : 404 });
-    } catch {
+    } catch (error) {
+      onItemError?.(blobPath, error);
       results.push({ blobPath, deleted: false, status: 500 });
     }
   }

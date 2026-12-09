@@ -176,7 +176,6 @@ test('buildMetadataEntry exposes media UI control metadata without provider conf
         availableImageSizes: ['1K', '2K'],
         availableVoices: ['Kore', 'Puck'],
         availableLanguages: ['en-US', 'ar-AR'],
-        supportedReasoningEfforts: ['none', 'low'],
         pricing: { image: 0.01 },
     });
     t.deepEqual(entry.pricingAliases, ['provider-media-model']);
@@ -276,5 +275,5 @@ test('public example config exposes only current model definitions', (t) => {
 test('sys_model_metadata pathway keeps JSON response configuration', (t) => {
     t.true(sysModelMetadata.json);
     t.false(sysModelMetadata.manageTokenLength);
-    t.deepEqual(sysModelMetadata.inputParameters, { category: '' });
+    t.deepEqual(sysModelMetadata.inputParameters, { category: '', includePerformance: false });
 });

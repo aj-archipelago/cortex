@@ -6,6 +6,22 @@ import urllib.parse
 from aiohttp import web
 import azure.functions as func
 from document_converter import convert_from_uri, convert_from_stream
+from safe_download import MAX_DOCUMENT_BYTES
+
+
+def build_content_disposition(filename: str) -> str:
+    """Build a latin-1 safe Content-Disposition header with RFC 5987 UTF-8 fallback."""
+    clean = "".join(
+        c for c in str(filename or "document.pdf")
+        if ord(c) >= 32 and ord(c) != 127 and c not in ('"', "\\")
+    ).strip() or "document.pdf"
+    if all(0x20 <= ord(c) <= 0x7E for c in clean):
+        return f'attachment; filename="{clean}"'
+    stem = clean[:-4] if clean.lower().endswith(".pdf") else clean
+    ascii_stem = "".join(c if (c.isascii() and (c.isalnum() or c in "._-")) else "_" for c in stem).strip("._-")
+    ascii_fallback = f"{ascii_stem[:80]}.pdf" if ascii_stem else "document.pdf"
+    encoded = urllib.parse.quote(clean, safe="")
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
 async def handle_azure_function_request(req: func.HttpRequest) -> func.HttpResponse:
@@ -22,7 +38,7 @@ async def handle_azure_function_request(req: func.HttpRequest) -> func.HttpRespo
     uri = req.params.get('uri')
     if not uri:
         try:
-            req_body = await req.get_json()
+            req_body = req.get_json()
             uri = req_body.get('uri')
         except ValueError:
             pass
@@ -55,7 +71,7 @@ async def handle_azure_function_request(req: func.HttpRequest) -> func.HttpRespo
             status_code=200,
             mimetype="application/pdf",
             headers={
-                "Content-Disposition": f'attachment; filename="{result["filename"]}"',
+                "Content-Disposition": build_content_disposition(result["filename"]),
                 "Content-Type": "application/pdf"
             }
         )
@@ -95,10 +111,14 @@ async def handle_aiohttp_request(request: web.Request) -> web.Response:
                     # Read file in chunks to avoid RAM bloat
                     chunks = []
                     chunk_count = 0
+                    size = 0
                     while True:
                         chunk = await part.read_chunk(8192)  # 8KB chunks
                         if not chunk:
                             break
+                        size += len(chunk)
+                        if size > MAX_DOCUMENT_BYTES:
+                            return web.json_response({"error": "Document exceeds the 100 MiB conversion limit"}, status=413)
                         chunks.append(chunk)
                         chunk_count += 1
                     
@@ -183,7 +203,7 @@ async def handle_aiohttp_request(request: web.Request) -> web.Response:
             status=200,
             content_type="application/pdf",
             headers={
-                "Content-Disposition": f'attachment; filename="{result["filename"]}"'
+                "Content-Disposition": build_content_disposition(result["filename"])
             }
         )
     else:
